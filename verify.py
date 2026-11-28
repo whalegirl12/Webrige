@@ -172,6 +172,31 @@ class Verification(unittest.TestCase):
         self.assertIn('仅用于语气、关系和风格', context)
         self.request('/api/reminders/ack', {'id': sent['id'], 'ok': True})
 
+    def test_full_custom_prompt_preserves_system_rules_and_skips_the_preset(self):
+        from unittest.mock import patch
+
+        settings = json.loads(self.settings.read_text(encoding='utf-8'))
+        custom_prompt = '你是棠棠。\n语气直爽，遇到文件先问清用途。'
+        settings['persona'].update(promptMode='custom', fullPrompt=custom_prompt,
+                                   name='旧预设角色', instruction='旧预设提示词')
+        self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
+        self.harness.action = lambda _: self.service.tool_action({'name': 'computer_info', 'arguments': {}})['message']
+        with patch('conversation.compose', return_value={}) as compose, \
+                patch('conversation.cpu_model', return_value='Webrige Fixture Processor'):
+            self.incoming(text='告诉我这台电脑的 CPU 型号')
+            sent = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+            compose.assert_not_called()
+        self.assertEqual(sent['text'], '本机 CPU 型号：Webrige Fixture Processor')
+        text, system, _, context = self.harness.turns[0]
+        self.assertEqual(text, '告诉我这台电脑的 CPU 型号')
+        self.assertTrue(system.startswith('【Webrige 的真实身份和工具规则'))
+        self.assertIn('computer_info', system)
+        self.assertTrue(system.endswith('【用户自定义人设】\n' + custom_prompt))
+        self.assertNotIn('旧预设', system + context)
+        self.assertNotIn('【角色资料', context)
+        self.assertIn('"workspaceWrite"', context)
+        self.request('/api/reminders/ack', {'id': sent['id'], 'ok': True})
+
     def test_image_question_reuses_latest_attachment_from_the_same_sender(self):
         from PIL import Image
 

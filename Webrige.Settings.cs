@@ -147,6 +147,10 @@ internal sealed partial class WorkspaceWindow
         var fields = Record("label", title.Length == 0 ? fallback : title, "name", name.Length == 0 ? fallback : name,
                             "personality", Text(row, "personality"), "style", Text(row, "style"),
                             "relationship", Text(row, "relationship"), "instruction", prompt);
+        string mode = Text(row, "promptMode");
+        if (mode == "custom" || mode == "preset") fields["promptMode"] = mode;
+        if (Value(row, "fullPrompt") is string) fields["fullPrompt"] = Text(row, "fullPrompt").Trim();
+        if (Value(row, "fullPromptLabel") is string) fields["fullPromptLabel"] = Text(row, "fullPromptLabel").Trim();
         foreach (string key in new[] { "job", "appearance", "background", "ownerName", "emoji" })
             if (Value(row, key) is string) fields[key] = Value(row, key);
         foreach (string key in new[] { "age", "privateMaxChars", "groupMaxChars", "historyTurns", "groupHistoryTurns",
@@ -178,7 +182,7 @@ internal sealed partial class WorkspaceWindow
         if (dialog.ShowDialog(this) != true) return;
         fields["schemaVersion"] = 1;
         fields["personaName"] = fields["name"];
-        fields["customPrompt"] = fields["instruction"];
+        fields["customPrompt"] = Text(fields, "promptMode") == "custom" ? fields["fullPrompt"] : fields["instruction"];
         try { File.WriteAllText(dialog.FileName, json.Serialize(fields), new UTF8Encoding(false)); }
         catch (Exception) { Log("无法导出人设。"); }
     }
@@ -208,7 +212,8 @@ internal sealed partial class WorkspaceWindow
                 else body = File.ReadAllText(file, Encoding.UTF8).Trim();
                 string filename = Path.GetFileNameWithoutExtension(file);
                 var rows = new List<Dictionary<string, object>>();
-                if (extension != ".json" && extension != ".zip") rows.Add(Record("name", filename, "customPrompt", body));
+                if (extension != ".json" && extension != ".zip")
+                    rows.Add(Record("name", filename, "promptMode", "custom", "fullPrompt", body));
                 else
                 {
                     object parsed = json.DeserializeObject(body);
@@ -224,7 +229,7 @@ internal sealed partial class WorkspaceWindow
                 {
                     var fields = NormalizePersona(row, filename);
                     string title = Text(fields, "label");
-                    if (Text(fields, "instruction").Length == 0 && Text(fields, "personality").Length == 0 &&
+                    if (Text(fields, "fullPrompt").Length == 0 && Text(fields, "instruction").Length == 0 && Text(fields, "personality").Length == 0 &&
                         Text(fields, "style").Length == 0 && !row.ContainsKey("personaName")) continue;
                     existing.RemoveAll(item => Text(item, "label") == title);
                     existing.Add(fields);

@@ -68,7 +68,16 @@ def settings_at(file):
         return {}
 
 
+def full_persona_prompt(settings):
+    fields = settings.get('persona') or {}
+    prompt = fields.get('fullPrompt')
+    return prompt.strip() if fields.get('promptMode') == 'custom' and isinstance(prompt, str) else ''
+
+
 def persona_system(settings):
+    custom = full_persona_prompt(settings)
+    if custom:
+        return PRODUCT_RULES + '\n\n【用户自定义人设】\n' + custom
     fields = settings.get('persona') or {}
     return (PRODUCT_RULES + '\n'
             '当前人设名字：' + (clean(fields.get('name'), 48) or '小澄') + '。\n'
@@ -617,6 +626,7 @@ class ConversationService:
                      details_row['sender'] == self.approval_contact(settings)))
             group = row['chat'].endswith('@chatroom')
             voice_settings = voice_config(settings)
+            custom_persona = bool(full_persona_prompt(settings))
             persona = {}
             incoming = []
             emote = ''
@@ -646,6 +656,15 @@ class ConversationService:
                 if new:
                     prior = self.store.history(row['account'], row['chat'], 12, row['id'])
                     details['recentMessages'] = [[item['sender'], item['text'][:700], item['reply'][:700]] for item in prior]
+                runtime = ('以下是 Webrige 给本轮提供的运行状态。下一条独立文本块是当前来信。'
+                           '用户要求关闭或退出 Steam 时，优先使用 exit_steam；它会一次处理授权和退出，'
+                           '不要用按键或关闭窗口代替。授权被拒绝或超时时，请直接告知用户。'
+                           '微信 PDF 或 PPTX 附件可以用 document 工具读取和编辑。'
+                           '文件成果请写入 outputDirectory，收到明确的回传请求再调用 send_file。'
+                           '明确请求发朋友圈时按当前人设写正文并调用 publish_moment。以工具实际结果回复。\n'
+                           + json.dumps(details, ensure_ascii=False))
+                if custom_persona:
+                    return runtime
                 fallback = settings.get('persona') or {}
                 profile = [persona.get(key, '') for key in ('system', 'tail')] if persona else [
                     '性格：' + clean(fallback.get('personality'), 2000),
@@ -653,25 +672,19 @@ class ConversationService:
                     '关系设定：' + clean(fallback.get('relationship'), 1500),
                     clean(fallback.get('instruction') or fallback.get('customPrompt'), 24000),
                 ]
-                return ('以下是 Webrige 给本轮提供的运行状态。下一条独立文本块是当前来信。'
-                        '用户要求关闭或退出 Steam 时，优先使用 exit_steam；它会一次处理授权和退出，'
-                        '不要用按键或关闭窗口代替。授权被拒绝或超时时，请直接告知用户。'
-                        '微信 PDF 或 PPTX 附件可以用 document 工具读取和编辑。'
-                        '文件成果请写入 outputDirectory，收到明确的回传请求再调用 send_file。'
-                        '明确请求发朋友圈时按当前人设写正文并调用 publish_moment。以工具实际结果回复。\n'
-                        + json.dumps(details, ensure_ascii=False) + '\n'
-                        + '【角色资料，仅用于语气、关系和风格】\n' + '\n\n'.join(part for part in profile if part))
+                return runtime + '\n【角色资料，仅用于语气、关系和风格】\n' + '\n\n'.join(part for part in profile if part)
             try:
                 self.exchange, incoming = self.prepare_exchange(settings, row)
-                try:
-                    persona = compose(settings, self.settings_path.parent, row, owner, memory,
-                                      self.store.count_before(row), details_row.get('chat_title', ''))
-                except FileNotFoundError:
-                    self.emit('log', stage='persona', status='missing', turn=row['id'],
-                              message='人设运行时缺失，请重新安装 Webrige。')
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    self.emit('log', stage='persona', status='fallback', turn=row['id'],
-                              message='完整人设模块未响应，本轮使用已保存的基础人设。')
+                if not custom_persona:
+                    try:
+                        persona = compose(settings, self.settings_path.parent, row, owner, memory,
+                                          self.store.count_before(row), details_row.get('chat_title', ''))
+                    except FileNotFoundError:
+                        self.emit('log', stage='persona', status='missing', turn=row['id'],
+                                  message='人设运行时缺失，请重新安装 Webrige。')
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        self.emit('log', stage='persona', status='fallback', turn=row['id'],
+                                  message='完整人设模块未响应，本轮使用已保存的基础人设。')
                 self.current_turn = row
                 self.handled_actions.clear()
                 answer = self.harness.execute(settings, persona_system(settings), lambda stamp: self.store.get_session(row, stamp),

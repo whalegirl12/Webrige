@@ -19,7 +19,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Webrige")]
 [assembly: System.Reflection.AssemblyProduct("Webrige")]
-[assembly: System.Reflection.AssemblyVersion("0.4.2.0")]
+[assembly: System.Reflection.AssemblyVersion("0.4.3.0")]
 
 internal static class Program
 {
@@ -303,7 +303,7 @@ internal sealed partial class WorkspaceWindow : Window
         brand.Margin = new Thickness(5, 0, 0, 34);
         DockPanel.SetDock(brand, Dock.Top);
         sidebar.Children.Add(brand);
-        var version = Label("Webrige  0.4.2", 11, false, "#A7C6BF");
+        var version = Label("Webrige  0.4.3", 11, false, "#A7C6BF");
         version.Margin = new Thickness(10, 0, 0, 0);
         DockPanel.SetDock(version, Dock.Bottom);
         sidebar.Children.Add(version);
@@ -462,11 +462,32 @@ internal sealed partial class WorkspaceWindow : Window
         var wrap = Page("人设", "同一套人设用于微信聊天、工具任务和本机试聊。");
         var current = Persona();
         var card = new StackPanel();
+        const string customTitle = "完全自定义提示词";
+        bool startsCustom = Text(current, "promptMode") == "custom";
+        var mode = new ComboBox { ItemsSource = new[] { "预设和字段", customTitle }, SelectedIndex = startsCustom ? 1 : 0 };
+        Field(card, "编辑方式", mode);
         var originals = OriginalPresets().ToList();
         var builtIn = originals.Concat(Presets()).ToList();
         var choices = builtIn.Concat(Items(Value(settings, "savedPersonas"))).ToList();
         var presets = new ComboBox { ItemsSource = choices.Select(row => Text(row, "label")).ToList(), SelectedIndex = -1 };
         Field(card, "从预设载入", presets);
+        var standardPanel = new StackPanel();
+        var customPanel = new StackPanel();
+        card.Children.Add(standardPanel);
+        card.Children.Add(customPanel);
+        var fullPrompt = Editor(Text(current, "fullPrompt"), true, 260);
+        var customName = Editor(Text(current, "fullPromptLabel", startsCustom ? Text(current, "label") : ""), false);
+        customPanel.Children.Add(Label("在这里写完整的人设。Webrige 会在前面加上工具和权限规则。", 12, false, "#617A75"));
+        Field(customPanel, "自定义提示词", fullPrompt);
+        Field(customPanel, "预设名称（可选）", customName);
+        System.Action updateMode = delegate
+        {
+            bool custom = mode.SelectedIndex == 1;
+            standardPanel.Visibility = custom ? Visibility.Collapsed : Visibility.Visible;
+            customPanel.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+        };
+        mode.SelectionChanged += delegate { updateMode(); };
+        updateMode();
         var name = Editor(Text(current, "name"), false);
         var personality = Editor(Text(current, "personality"), true, 72);
         var style = Editor(Text(current, "style"), true, 66);
@@ -500,15 +521,15 @@ internal sealed partial class WorkspaceWindow : Window
         Grid.SetColumn(identityRight, 2);
         identity.Children.Add(identityLeft);
         identity.Children.Add(identityRight);
-        card.Children.Add(identity);
-        Field(card, "你们的关系和称呼", relationship);
-        Field(card, "对本人的称呼", owner);
-        Field(card, "私聊回复字数", privateLimit);
-        Field(card, "群聊回复字数", groupLimit);
-        Field(card, "颜文字用量", emoji);
-        card.Children.Add(Row(proactive, opinions, roast));
-        card.Children.Add(Gap(8));
-        Field(card, "自定义提示词", instructions);
+        standardPanel.Children.Add(identity);
+        Field(standardPanel, "你们的关系和称呼", relationship);
+        Field(standardPanel, "对本人的称呼", owner);
+        Field(standardPanel, "私聊回复字数", privateLimit);
+        Field(standardPanel, "群聊回复字数", groupLimit);
+        Field(standardPanel, "颜文字用量", emoji);
+        standardPanel.Children.Add(Row(proactive, opinions, roast));
+        standardPanel.Children.Add(Gap(8));
+        Field(standardPanel, "补充提示词", instructions);
         presets.SelectionChanged += delegate
         {
             int index = presets.SelectedIndex;
@@ -525,12 +546,23 @@ internal sealed partial class WorkspaceWindow : Window
             emoji.SelectedItem = Text(row, "emoji", "正常");
             proactive.IsChecked = Preference(row, "proactive", true);
             opinions.IsChecked = Preference(row, "opinions", true); roast.IsChecked = Preference(row, "masterRoast");
+            bool custom = Text(row, "promptMode") == "custom";
+            if (custom)
+            {
+                fullPrompt.Text = Text(row, "fullPrompt");
+                customName.Text = Text(row, "label");
+            }
+            mode.SelectedIndex = custom ? 1 : 0;
         };
         Func<Dictionary<string, object>> currentFields = delegate
         {
+            bool custom = mode.SelectedIndex == 1;
+            string title = custom ? customName.Text.Trim() : name.Text.Trim();
+            if (custom && title.Length == 0) title = customTitle;
             var fields = NormalizePersona(preserved, name.Text.Trim());
-            foreach (var kv in Record("label", name.Text.Trim(), "name", name.Text.Trim(), "personality", personality.Text.Trim(),
+            foreach (var kv in Record("label", title, "name", name.Text.Trim(), "personality", personality.Text.Trim(),
                           "style", style.Text.Trim(), "relationship", relationship.Text.Trim(), "instruction", instructions.Text.Trim(),
+                          "promptMode", custom ? "custom" : "preset", "fullPrompt", fullPrompt.Text.Trim(), "fullPromptLabel", customName.Text.Trim(),
                           "age", BoundedInteger(age.Text, 23, 1, 120), "job", job.Text.Trim(), "appearance", looks.Text.Trim(),
                           "background", background.Text.Trim(), "ownerName", owner.Text.Trim(), "emoji", emoji.SelectedItem as string ?? "正常",
                           "privateMaxChars", BoundedInteger(privateLimit.Text, 280, 40, 800),
@@ -553,24 +585,38 @@ internal sealed partial class WorkspaceWindow : Window
                         throw new InvalidDataException("人设预设载入失败：" + Text(builtIn[index], "label") + "/" + key);
                 }
             }
+            mode.SelectedIndex = 1;
+            fullPrompt.Text = "自定义人物设定。";
+            var custom = NormalizePersona(currentFields(), customTitle);
+            if (Text(custom, "promptMode") != "custom" || Text(custom, "fullPrompt") != fullPrompt.Text ||
+                customPanel.Visibility != Visibility.Visible || standardPanel.Visibility != Visibility.Collapsed)
+                throw new InvalidDataException("完全自定义提示词载入失败。");
         }
         var saved = Label("", 12, false, "#0F665C");
+        Func<bool> validPersona = delegate
+        {
+            bool custom = mode.SelectedIndex == 1;
+            if (custom && String.IsNullOrWhiteSpace(fullPrompt.Text)) { saved.Text = "请填写完整的自定义提示词。"; return false; }
+            if (!custom && String.IsNullOrWhiteSpace(name.Text)) { saved.Text = "请给助手填写一个名字。"; return false; }
+            return true;
+        };
         var actions = Row(Action("保存人设", delegate
         {
-            if (String.IsNullOrWhiteSpace(name.Text)) { saved.Text = "请给助手填写一个名字。"; return; }
+            if (!validPersona()) return;
             settings["persona"] = currentFields();
             if (Save()) saved.Text = "已保存，从下一条消息开始使用。";
         }, "AccentAction"), Action("导入预设 / 提示词", ImportPersonaPresets), Action("存为我的预设", delegate
         {
-            if (String.IsNullOrWhiteSpace(name.Text)) { saved.Text = "请填写预设名称。"; return; }
+            if (!validPersona()) return;
+            var fields = currentFields();
             var rows = Items(Value(settings, "savedPersonas"));
-            rows.RemoveAll(item => Text(item, "label") == name.Text.Trim());
-            rows.Add(currentFields());
+            rows.RemoveAll(item => Text(item, "label") == Text(fields, "label"));
+            rows.Add(fields);
             settings["savedPersonas"] = rows;
             if (Save()) Navigate("persona");
         }));
         card.Children.Add(actions);
-        card.Children.Add(Row(Action("导出人设", delegate { ExportPersona(currentFields()); })));
+        card.Children.Add(Row(Action("导出人设", delegate { if (validPersona()) ExportPersona(currentFields()); })));
         card.Children.Add(Gap(6));
         card.Children.Add(saved);
         wrap.Children.Add(Card(card));
