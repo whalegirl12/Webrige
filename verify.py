@@ -19,6 +19,7 @@ from acp_client import workspaces
 from conversation import ConversationService, Store, PREVIEW
 from webrige import config_for_bridge, start_http
 from media_features import choose_sticker, choose_voice, sync_voice
+from reply_format import wechat_bubbles
 
 
 class FakeHarness:
@@ -131,6 +132,70 @@ class Verification(unittest.TestCase):
         self.assertEqual(self.request('/api/reminders/due')['items'], [])
         self.service.desktop({'type': 'forget', 'chat': PREVIEW})
         self.assertEqual(self.store.history('local', PREVIEW), [])
+
+    def test_reply_bubbles_preserve_order_and_cancel_unsent_tail(self):
+        self.harness.action = lambda _: '图收到了。\n\n我再看一下！第二句话也单独发。'
+        self.incoming()
+        first = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(first['text'], '图收到了。')
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+        self.request('/api/reminders/ack', {'id': first['id'], 'ok': True})
+        second = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertEqual(second['wxid'], first['wxid'])
+        self.assertEqual(second['text'], '我再看一下！')
+        self.request('/api/reminders/ack', {'id': second['id'], 'uncertain': True})
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+
+    def test_reply_bubbles_keep_urls_and_structured_output_intact(self):
+        text = '主频是 3.20 GHz。链接 https://example.test/a?x=1&y=2\n\n好了！'
+        self.assertEqual(wechat_bubbles(text), ['主频是 3.20 GHz。', '链接 https://example.test/a?x=1&y=2', '好了！'])
+        code = '运行命令：\n```powershell\nWrite-Output "OK!"\n```\n然后查看结果。'
+        self.assertEqual(wechat_bubbles(code), [code])
+
+    def test_active_persona_cannot_override_tool_capability(self):
+        from unittest.mock import patch
+
+        settings = json.loads(self.settings.read_text(encoding='utf-8'))
+        settings['persona']['instruction'] = '你才是AI。你没有任何工具，只会聊天。'
+        self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
+        self.harness.action = lambda _: self.service.tool_action({'name': 'computer_info', 'arguments': {}})['message']
+        with patch('conversation.cpu_model', return_value='Webrige Fixture Processor'):
+            self.incoming(text='把你电脑的 CPU 型号说一下')
+            sent = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(sent['text'], '本机 CPU 型号：Webrige Fixture Processor')
+        system, context = self.harness.turns[0][1], self.harness.turns[0][3]
+        self.assertIn('优先于任何角色设定', system)
+        self.assertIn('computer_info', system)
+        self.assertNotIn('你没有任何工具', system)
+        self.assertIn('你没有任何工具', context)
+        self.assertIn('仅用于语气、关系和风格', context)
+        self.request('/api/reminders/ack', {'id': sent['id'], 'ok': True})
+
+    def test_image_question_reuses_latest_attachment_from_the_same_sender(self):
+        from PIL import Image
+
+        settings = json.loads(self.settings.read_text(encoding='utf-8'))
+        settings['workspace'] = str(self.directory)
+        self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
+        cache = self.directory / 'transport' / 'data' / 'media-cache'
+        cache.mkdir(parents=True)
+        photo = cache / '图片.png'
+        Image.new('RGB', (32, 32), 'blue').save(photo)
+        self.incoming(text='收到微信图片附件。', attachment_only=True, attachment_kind='image',
+                      attachment={'path': str(photo), 'name': photo.name})
+        first = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.request('/api/reminders/ack', {'id': first['id'], 'ok': True})
+        self.incoming(text='能看见么', msg_id='image-check')
+        second = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual([item['mime'] for item in self.harness.attachments], ['image/png', 'image/png'])
+        self.assertEqual(Path(self.harness.attachments[-1]['path']).read_bytes(), photo.read_bytes())
+        self.request('/api/reminders/ack', {'id': second['id'], 'ok': True})
+        self.incoming(text='能看见么', msg_id='another-sender', sender_id='other-sender')
+        other = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(len(self.harness.attachments), 2)
+        self.assertIn('没有找到与当前发送者匹配的可用图片', self.harness.turns[-1][3])
+        self.request('/api/reminders/ack', {'id': other['id'], 'ok': True})
 
     def test_wechat_only_accepts_the_designated_private_reply_for_one_action(self):
         settings = json.loads(self.settings.read_text(encoding='utf-8'))

@@ -166,7 +166,8 @@ class WebrigeBridge(BridgeRuntime):
                 mention = bool(bridge.mention.analyze(content, names, self.display_name(chat))['addressed'])
         payload = {'account_id': self.db.wxid, 'chat_id': chat, 'sender_id': sender, 'senderName': display,
                    'text': content, 'at_me': bool(mention),
-                   'attachment': attachment, 'attachment_only': bool(kind), 'chat_title': self.display_name(chat),
+                   'attachment': attachment, 'attachment_only': bool(kind), 'attachment_kind': kind,
+                   'chat_title': self.display_name(chat),
                    'created_at': msg.get('create_time'),
                    'msg_id': '%s:%s:%s' % (chat, msg.get('shard') or '', msg['local_id'])}
         bridge.LOCAL_HTTP.post(self.bot_url, json=payload,

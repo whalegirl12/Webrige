@@ -13,6 +13,8 @@ def definition(name, description, field, detail):
 
 
 TOOLS = [
+    {'name': 'computer_info', 'description': '读取 Webrige 所在这台 Windows 电脑的实际 CPU 型号。只在用户询问 CPU 或处理器型号时调用。',
+     'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
     definition('send_file', '向当前微信会话发送用户要求的工作区成果附件。', 'path', '当前任务输出目录内的文件路径'),
     definition('publish_moment', '按已绑定本人账号的明确指令发表一条微信朋友圈文字。', 'text', '8 至 120 个字的朋友圈正文'),
     {'name': 'document', 'description': '读取当前任务的微信 PDF/PPTX 附件，或在任务输出目录另存修改副本。',
@@ -29,7 +31,7 @@ TOOLS = [
 
 def handle(method, params):
     if method == 'initialize':
-        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.1'},
+        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.2'},
                 'capabilities': {'tools': {}}}
     if method == 'ping':
         return {}

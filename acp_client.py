@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,45 @@ import subprocess
 import sys
 import threading
 import time
+
+
+IMAGE_FORMATS = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def selected_model(value):
+    try:
+        pair = json.loads(value or 'null')
+    except (TypeError, ValueError):
+        return '', ''
+    if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(item, str) and item for item in pair):
+        return '', ''
+    return tuple(pair)
+
+
+def inline_image(path, mime):
+    if mime not in IMAGE_FORMATS:
+        return None
+    try:
+        if path.stat().st_size <= INLINE_IMAGE_BYTES:
+            data = path.read_bytes()
+            if not data:
+                return None
+        else:
+            from PIL import Image, ImageOps
+
+            with Image.open(path) as original:
+                photo = ImageOps.exif_transpose(original)
+                photo.thumbnail((2048, 2048))
+                with BytesIO() as buffer:
+                    photo.convert('RGB').save(buffer, 'JPEG', quality=88)
+                    data = buffer.getvalue()
+            mime = 'image/jpeg'
+    except (ImportError, OSError, ValueError):
+        return None
+    if len(data) > INLINE_IMAGE_BYTES:
+        return None
+    return {'type': 'image', 'data': base64.b64encode(data).decode('ascii'), 'mimeType': mime}
 
 
 def number(value):
@@ -254,17 +294,11 @@ class Harness:
         if not executable:
             raise AcpError('未找到 DeepSeek Harness。可在「引擎」里选择安装位置。')
         workspace = self.workspace(settings)
-        model = settings.get('model', '') or 'deepseek-v4-flash'
-        try:
-            selected = json.loads(settings.get('modelChoice') or 'null')
-            if (isinstance(selected, list) and len(selected) == 2 and selected[0] == self.provider
-                    and isinstance(selected[1], str) and selected[1]):
-                model = selected[1]
-        except (TypeError, ValueError):
-            pass
+        engine_provider, selected = selected_model(settings.get('modelChoice'))
+        model = selected if engine_provider == self.provider else (settings.get('model', '') or 'deepseek-v4-flash')
         mode = 'read-only' if settings.get('permission') == 'read-only' else 'workspace-write'
-        stamp = hashlib.sha256(json.dumps([executable, workspace, system, self.provider, model, mode],
-                                         ensure_ascii=False).encode('utf-8')).hexdigest()
+        stamp = hashlib.sha256(json.dumps([executable, workspace, system, settings.get('persona'), self.provider, model, mode],
+                                         ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
         if self.client and self.signature == stamp and self.client.child.poll() is None:
             return workspace, stamp
         self.close()
@@ -290,7 +324,7 @@ class Harness:
         self.client = AcpClient(process, self.stopping, self.on_event, self.permissions)
         try:
             initialized = self.client.call('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
-                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.1'}})
+                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.2'}})
             self.client.inline_images = (initialized.get('agentCapabilities', {}).get('promptCapabilities', {})
                                          .get('image') is True)
             if not self.client.policy_ready.wait(3):
@@ -337,12 +371,38 @@ class Harness:
         return [{'name': 'webrige_wechat', 'command': sys.executable, 'args': ['-B', str(script)],
                  'env': [{'name': key, 'value': value} for key, value in self.tools.items()]}]
 
+    def vision_model(self, settings, system):
+        selected_provider, _ = selected_model(settings.get('modelChoice'))
+        if selected_provider and selected_provider != self.provider:
+            return ''
+        available = {selected_model(option['id']): option['id'] for option in self.catalog(settings, system)['models']}
+        for model in ('deepseek-flash', 'deepseek-v4-flash-vision-exp'):
+            if choice := available.get((self.provider, model)):
+                return choice
+        return ''
+
     def execute(self, settings, system, previous, remember, text, context, attachments=()):
         workspace, stamp = self.ensure(settings, system)
         model, reasoning = settings.get('modelChoice', ''), settings.get('reasoning', '')
+        images = {item['path']: inline_image(Path(item['path']), item['mime'])
+                  for item in attachments if item['mime'].startswith('image/')}
+        temporary = False
+        if any(images.values()) and not self.client.inline_images:
+            try:
+                if vision := self.vision_model(settings, system):
+                    workspace, stamp = self.ensure(dict(settings, modelChoice=vision), system)
+                    if self.client.inline_images:
+                        model, reasoning, temporary = vision, '', True
+                        self.on_event('log', stage='image', status='vision_route',
+                                      message='本轮图片交给当前账号可用的视觉模型。')
+            except (AcpError, OSError):
+                self.on_event('log', stage='image', status='vision_unavailable',
+                              message='当前 Harness 账号暂时没有可用的图片输入。')
+            if not temporary:
+                workspace, stamp = self.ensure(settings, system)
         if model or reasoning:
             stamp += ':' + hashlib.sha256(json.dumps([model, reasoning]).encode('utf-8')).hexdigest()
-        saved = previous(stamp)
+        saved = None if temporary else previous(stamp)
         identifier = saved or ''
         try:
             if identifier and identifier not in self.loaded:
@@ -357,21 +417,40 @@ class Harness:
                 response = self.client.call('session/new', {'cwd': workspace, 'mcpServers': self.mcp_servers()})
                 identifier = response['sessionId']
                 self.select_config(identifier, response.get('configOptions', []), model, reasoning)
-                remember(stamp, identifier)
+                if not temporary:
+                    remember(stamp, identifier)
             self.loaded.add(identifier)
-            parts = [{'type': 'text', 'text': context(new=not saved or identifier != saved)},
-                     {'type': 'text', 'text': text}]
+            extra = []
+            image_status = []
             for item in attachments:
                 location = Path(item['path'])
                 mime = item['mime']
-                parts.append({'type': 'resource_link', 'uri': location.as_uri(), 'name': item['name'], 'mimeType': mime})
-                if self.client.inline_images and mime.startswith('image/') and location.stat().st_size <= 8 * 1024 * 1024:
-                    parts.append({'type': 'image', 'data': base64.b64encode(location.read_bytes()).decode('ascii'),
-                                  'mimeType': mime})
+                extra.append({'type': 'resource_link', 'uri': location.as_uri(), 'name': item['name'], 'mimeType': mime})
+                if mime.startswith('image/'):
+                    payload = images.get(item['path'])
+                    if self.client.inline_images and payload:
+                        extra.append(payload)
+                        image_status.append('已附上原生图片内容，请看图后根据实际内容回复。')
+                    elif payload:
+                        image_status.append('桥接已经取得图像文件，但当前没有可用的模型图片输入。'
+                                            '如实说明本轮无法看图，不能说图是空白或请用户重复发送。')
+                    else:
+                        image_status.append('桥接已经取得附件，但未能把此文件转换成模型可读的图像。')
+            background = context(new=not saved or identifier != saved)
+            if image_status:
+                background += '\n\n【附件传递的真实状态】\n' + '\n'.join(image_status)
+            parts = [{'type': 'text', 'text': background}, {'type': 'text', 'text': text}, *extra]
             return self.client.prompt(identifier, parts)
         except (AcpError, OSError):
             self.close()
             raise
+        finally:
+            if temporary and self.client and identifier:
+                try:
+                    self.client.call('session/close', {'sessionId': identifier})
+                except (AcpError, OSError):
+                    self.close()
+                self.loaded.discard(identifier)
 
     def close(self):
         if self.client:

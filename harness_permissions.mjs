@@ -6,7 +6,8 @@ import { promisify } from 'node:util'
 export const name = 'webrige-tool-permissions'
 export const inject = ['tools']
 
-const READ_ONLY_TOOLS = new Set(['glob', 'grep', 'web_search', 'web_fetch', 'todo_write', 'todo_read'])
+const READ_ONLY_TOOLS = new Set(['glob', 'grep', 'web_search', 'web_fetch', 'todo_write', 'todo_read',
+  'computer_info', 'mcp__webrige_wechat__computer_info'])
 
 const run = promisify(execFile)
 const steamExit = String.raw`
