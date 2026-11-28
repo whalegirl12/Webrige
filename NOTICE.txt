@@ -1,0 +1,11 @@
+Webrige 0.4.1
+
+The Windows transport includes code derived from Whale Girl / 鲸鲸 (Copyright (c) 2026 Whale Girl contributors, original author @Banan1cee, https://github.com/Banan1cee/whale_girl).
+
+Webrige integrates the transport into a standalone Windows application. It sends text from user-selected chats to a conversation service, scopes reply modes by chat, and uses a UI Automation-only dispatch path. The transport's notices are preserved in the corresponding source.
+
+The bundled persona modules, original presets, and Moments publication code also come from Whale Girl. Node.js and its notices are in persona-runtime. The independently bundled pypdf wheel carries its BSD license in its distribution metadata.
+
+The separately packaged WebrigeVoice worker adapts the original project's voice synthesis, device routing and guarded recording code. The self-contained .NET runtime and NAudio retain their separate upstream notices.
+
+Webrige's combined source is distributed under AGPL-3.0-only. The corresponding source archive includes the build scripts, the modified transport and the relevant source notices. Bundled independent dependencies, including Python and wechatauto-replica, retain the licenses distributed with them. DeepSeek Harness is separately installed and invoked as a local process.

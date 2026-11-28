@@ -1,0 +1,53 @@
+"""Select a session engine independently of persona, transport and delivery."""
+
+from acp_client import AcpError, Harness
+
+
+ENGINES = {
+    'deepseek': 'DeepSeek Harness',
+    'codex': 'Codex',
+    'doubao': '豆包',
+    'workbody': 'WorkBody',
+}
+
+
+class EngineRouter:
+    def __init__(self, state, stopping, emit, permissions, tools, factories=None):
+        self.factories = {'deepseek': Harness} if factories is None else factories
+        self.arguments = (state, stopping, emit, permissions)
+        self.tools = tools
+        self.current = None
+        self.key = ''
+
+    def engine(self, settings):
+        key = settings.get('engine', 'deepseek')
+        if not isinstance(key, str) or key not in self.factories:
+            raise AcpError(f'{ENGINES.get(str(key), "所选引擎")} 的接入接口已预留，当前还没有启用。')
+        if self.key != key:
+            self.close()
+            self.current = self.factories[key](*self.arguments, tools=self.tools)
+            self.key = key
+        return self.current
+
+    def catalog(self, settings, system, selected=''):
+        key = settings.get('engine', 'deepseek')
+        if not isinstance(key, str) or key not in self.factories:
+            label = ENGINES.get(str(key), '所选引擎')
+            return {'models': [], 'reasoning': [], 'currentModel': '', 'currentReasoning': '',
+                    'message': label + ' 接口已预留，当前未启用。'}
+        return self.engine(settings).catalog(settings, system, selected)
+
+    def workspace(self, settings):
+        return self.engine(settings).workspace(settings)
+
+    def execute(self, settings, system, previous, remember, text, context, attachments=()):
+        engine = self.engine(settings)
+        key = self.key
+        return engine.execute(settings, system, lambda stamp: previous(key + ':' + stamp),
+                              lambda stamp, session: remember(key + ':' + stamp, session),
+                              text, context, attachments=attachments)
+
+    def close(self):
+        if self.current is not None:
+            self.current.close()
+        self.current, self.key = None, ''

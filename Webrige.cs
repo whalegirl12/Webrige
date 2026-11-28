@@ -1,0 +1,1017 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Forms = System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("Webrige")]
+[assembly: System.Reflection.AssemblyProduct("Webrige")]
+[assembly: System.Reflection.AssemblyVersion("0.4.1.0")]
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        var app = new Application();
+        bool selfTest = args.Contains("--self-test");
+        bool preview = args.Contains("--ui-preview");
+        bool acquired;
+        using (var instance = new Mutex(true, @"Local\Webrige", out acquired))
+        {
+            if (!acquired && !selfTest && !preview)
+            {
+                MessageBox.Show("Webrige 已在运行。", "Webrige");
+                return 1;
+            }
+            var window = new WorkspaceWindow(selfTest || preview);
+            if (selfTest)
+            {
+                window.VerifyPages();
+                return WorkspaceWindow.VerifyRuntime(true) ? 0 : 1;
+            }
+            return app.Run(window);
+        }
+    }
+}
+
+internal sealed partial class WorkspaceWindow : Window
+{
+    private const string PreviewId = "@webrige-preview";
+    private readonly string root = AppDomain.CurrentDomain.BaseDirectory;
+    private readonly string state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Webrige");
+    private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 4000000 };
+    private readonly Dictionary<string, object> settings = new Dictionary<string, object>();
+    private readonly Dictionary<string, List<Dictionary<string, object>>> histories = new Dictionary<string, List<Dictionary<string, object>>>();
+    private readonly List<Dictionary<string, object>> contacts = new List<Dictionary<string, object>>();
+    private readonly List<Dictionary<string, object>> projects = new List<Dictionary<string, object>>();
+    private readonly List<string> activity = new List<string>();
+    private readonly Dictionary<string, Button> navigation = new Dictionary<string, Button>();
+    private readonly Dictionary<string, string[]> pages = new Dictionary<string, string[]>
+    {
+        {"home", new[]{"工作台", "\uE80F"}}, {"persona", new[]{"人设", "\uE77B"}},
+        {"wechat", new[]{"微信桥接", "\uE8BD"}}, {"history", new[]{"聊天记录", "\uE81C"}},
+        {"engine", new[]{"模型与推理", "\uE7F4"}}, {"voice", new[]{"语音", "\uE720"}},
+        {"stickers", new[]{"表情包", "\uE76E"}}, {"diagnostics", new[]{"诊断", "\uE9D9"}}
+    };
+    private readonly Grid viewport = new Grid();
+    private readonly TextBlock pageTitle = new TextBlock();
+    private readonly TextBlock topState = new TextBlock();
+    private string currentPage = "home";
+    private string harnessPath = "";
+    private string account = "";
+    private string bridgeStatus = "已停止";
+    private string bridgeState = "stopped";
+    private string engineStatus = "待启动";
+    private string historyChat = "";
+    private TextBlock bridgeValue, engineValue;
+    private TextBox diagnosticBox;
+    private ScrollViewer conversationScroll;
+    private StackPanel conversationPanel;
+    private ComboBox contactPicker;
+    private TextBox contactSearch;
+    private ComboBox approvalPicker;
+    private TextBox approvalSearch;
+    private Process service;
+    private bool attachPending;
+    private bool closing;
+    private System.Media.SoundPlayer voiceSample;
+
+    internal WorkspaceWindow(bool testing)
+    {
+        using (var file = File.OpenRead(Path.Combine(root, "Theme.xaml")))
+            Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Load(file));
+        Title = "Webrige";
+        Width = 1140;
+        Height = 790;
+        MinWidth = 900;
+        MinHeight = 650;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
+        FontSize = 13;
+        UseLayoutRounding = true;
+        Background = Brush("#F2F7F5");
+        string icon = Path.Combine(root, "Webrige.ico");
+        if (File.Exists(icon)) Icon = BitmapFrame.Create(new Uri(icon));
+        if (!testing) LoadSettings();
+        Content = Shell();
+        string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
+        Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
+        if (!testing) Loaded += delegate { StartService(); };
+        Closing += delegate { StopService(); };
+    }
+
+    internal static bool VerifyRuntime(bool runPython)
+    {
+        string folder = AppDomain.CurrentDomain.BaseDirectory;
+        foreach (string name in new[] { "python\\python.exe", "python\\python312.dll", "python\\python312.zip", "webrige.py", "media_features.py", "persona-runtime\\node.exe", "persona-runtime\\persona.cjs" })
+            if (!File.Exists(Path.Combine(folder, name))) return false;
+        if (!runPython) return true;
+        try
+        {
+            using (var proc = Process.Start(new ProcessStartInfo(Path.Combine(folder, "python", "python.exe"), "-B -c \"import sqlite3; import ssl; print('OK')\"")
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = folder }))
+                return proc.WaitForExit(8000) && proc.ExitCode == 0 && proc.StandardOutput.ReadToEnd().Trim() == "OK";
+        }
+        catch (Exception) { return false; }
+    }
+
+    internal void VerifyPages()
+    {
+        foreach (string page in pages.Keys) Navigate(page);
+        PersonaPage(true);
+        string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
+        Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
+        var visual = (UIElement)Content;
+        visual.Measure(new Size(1140, 750));
+        visual.Arrange(new Rect(0, 0, 1140, 750));
+        visual.UpdateLayout();
+        string capture = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER");
+        if (!String.IsNullOrWhiteSpace(capture))
+        {
+            var image = new RenderTargetBitmap(1140, 750, 96, 96, PixelFormats.Pbgra32);
+            image.Render(visual);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using (var stream = File.Create(capture)) encoder.Save(stream);
+        }
+    }
+
+    private static SolidColorBrush Brush(string color)
+    {
+        var brush = (SolidColorBrush)new BrushConverter().ConvertFromString(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Dictionary<string, object> Record(params object[] args)
+    {
+        var result = new Dictionary<string, object>();
+        for (int i = 0; i < args.Length; i += 2) result[(string)args[i]] = args[i + 1];
+        return result;
+    }
+
+    private static object Value(Dictionary<string, object> row, string key)
+    {
+        object value;
+        return row != null && row.TryGetValue(key, out value) ? value : null;
+    }
+
+    private static string Text(Dictionary<string, object> row, string key, string fallback = "")
+    {
+        return (Value(row, key) as string) ?? fallback;
+    }
+
+    private static List<Dictionary<string, object>> Items(object value)
+    {
+        var rows = value as IEnumerable;
+        return rows == null || value is string ? new List<Dictionary<string, object>>() : rows.Cast<object>().OfType<Dictionary<string, object>>().ToList();
+    }
+
+    private Dictionary<string, object> Persona()
+    {
+        return Value(settings, "persona") as Dictionary<string, object> ?? Presets()[0];
+    }
+
+    private static Dictionary<string, object>[] Presets()
+    {
+        return new[] {
+            Record("label", "自在聊天", "name", "小澄", "job", "自由撰稿人",
+                "appearance", "栗色短发，常穿浅色衬衫和帆布鞋。", "background", "爱收集路上听到的故事，空闲时常逛书店和咖啡馆。",
+                "personality", "亲切、好奇，有自己的想法。愿意接梗，也会认真听人说话。", "style", "像微信里熟悉的朋友。短句自然，少用套路和长段大道理。",
+                "relationship", "是熟悉的朋友，叫我时用上下文里约定的称呼。", "instruction", ""),
+            Record("label", "冷静搭档", "name", "青岚", "job", "项目协调员",
+                "appearance", "黑色短发，常穿深色夹克，习惯带一本小记事本。", "background", "习惯把复杂项目的分工和时间理顺，喜欢用清单跟进。",
+                "personality", "冷静、直接、靠谱。会指出不确定性。", "style", "先给结论，必要时补短步骤。可以有简短的冷幽默。",
+                "relationship", "平等协作的搭档。", "instruction", ""),
+            Record("label", "活泼一点", "name", "桃气", "job", "插画师",
+                "appearance", "齐肩棕发，常戴一对不对称耳饰，喜欢亮色针织衫。", "background", "做插画时爱从日常小事里找灵感，经常和朋友分享好笑的片段。",
+                "personality", "活泼、机灵，偶尔会调侃，但能分辨严肃场合。", "style", "像在微信发消息，短句，有节奏。适度使用表情和口语。",
+                "relationship", "认识很久的朋友。", "instruction", ""),
+            Record("label", "技术搭档", "name", "知行", "job", "软件工程师",
+                "appearance", "黑框眼镜，常穿深灰色连帽衫。", "background", "做过桌面工具，遇到故障习惯先重现和检查日志，再决定改哪里。",
+                "personality", "稳重、讲证据。", "style", "先说结论，再说明检查结果。", "relationship", "结对解决问题的同事。",
+                "instruction", "处理代码问题时先看实际文件和运行结果，能验证的就验证。遇到不确定的地方说清依据。"),
+            Record("label", "温柔陪伴", "name", "晚禾", "job", "书店店员",
+                "appearance", "长发松松束起，常穿米色开衫。", "background", "喜欢安静的书店和散步，熟悉和朋友安静聊一会儿的节奏。",
+                "personality", "温柔，有耐心，尊重界限。", "style", "短句，先回应对方的感受。", "relationship", "聊得来的朋友。",
+                "instruction", "日常陪伴时以倾听为主。只有对方开口求助时，才给具体建议。"),
+            Record("label", "群聊熟人", "name", "阿松", "job", "视频剪辑师",
+                "appearance", "深色短发，常穿格子衬衫，背包里总有耳机。", "background", "混熟了几个兴趣群，喜欢看短片、接群友的梗，也乐于帮忙。",
+                "personality", "轻松、会接梗，知道什么时候该认真。", "style", "自然口语，通常一两句。", "relationship", "熟悉的群友。",
+                "instruction", "先辨认谁在说话和回复对象。被点名时直接答，认真问题给实质回答，避开固定口头禅。")
+        };
+    }
+
+    private List<Dictionary<string, object>> Routes()
+    {
+        return Items(Value(settings, "routes"));
+    }
+
+    private void LoadSettings()
+    {
+        try
+        {
+            string path = Path.Combine(state, "settings.json");
+            if (File.Exists(path))
+                foreach (var pair in json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8))) settings[pair.Key] = pair.Value;
+            if (!settings.ContainsKey("routes") && Text(settings, "chatId").Length != 0 && Text(settings, "senderId").Length != 0)
+            {
+                string id = Text(settings, "chatId");
+                settings["routes"] = new[] { Record("id", id, "name", "原有会话", "sender", Text(settings, "senderId"),
+                                                     "mode", id.EndsWith("@chatroom") ? "at" : "auto", "enabled", true) };
+            }
+        }
+        catch (Exception) { activity.Add("无法读取旧设置，已加载默认人设。"); }
+    }
+
+    private bool Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(state);
+            string path = Path.Combine(state, "settings.json");
+            string temp = Path.Combine(state, "settings.new");
+            File.WriteAllText(temp, json.Serialize(settings), new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
+            return true;
+        }
+        catch (Exception) { Log("无法保存设置。请检查 Webrige 的本地目录权限。"); return false; }
+    }
+
+    private static TextBlock Label(string text, double size = 13, bool strong = false, string color = "#192A2D")
+    {
+        return new TextBlock { Text = text, FontSize = size, Foreground = Brush(color),
+                               FontWeight = strong ? FontWeights.SemiBold : FontWeights.Normal, TextWrapping = TextWrapping.Wrap };
+    }
+
+    private Button Action(string text, Action callback, string style = "Action")
+    {
+        var button = new Button { Content = text, Style = (Style)FindResource(style), Margin = new Thickness(0, 0, 8, 0) };
+        button.Click += delegate { callback(); };
+        return button;
+    }
+
+    private static Border Card(UIElement body, string color = "#FFFFFF")
+    {
+        return new Border { Child = body, Background = Brush(color), BorderBrush = Brush("#DCE8E5"),
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Padding = new Thickness(20), Margin = new Thickness(0, 0, 0, 14) };
+    }
+
+    private static StackPanel Column(params UIElement[] items)
+    {
+        var panel = new StackPanel();
+        foreach (var item in items) panel.Children.Add(item);
+        return panel;
+    }
+
+    private static StackPanel Row(params UIElement[] items)
+    {
+        var panel = new StackPanel { Orientation = Orientation.Horizontal };
+        foreach (var item in items) panel.Children.Add(item);
+        return panel;
+    }
+
+    private static UIElement Gap(double height) { return new Border { Height = height }; }
+
+    private Grid Shell()
+    {
+        var shell = new Grid { Background = Brush("#F2F7F5") };
+        shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(192) });
+        shell.ColumnDefinitions.Add(new ColumnDefinition());
+        var sidebar = new DockPanel { Margin = new Thickness(14, 22, 14, 16), LastChildFill = true };
+        var emblem = new Border { Background = Brush("#0F665C"), CornerRadius = new CornerRadius(11), Width = 38, Height = 38, Child =
+            new TextBlock { Text = "W", Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = 24, FontWeight = FontWeights.Bold,
+                TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
+        var word = Label("Webrige", 19, true);
+        word.Margin = new Thickness(10, 7, 0, 0);
+        var brand = Row(emblem, word);
+        brand.Margin = new Thickness(5, 0, 0, 34);
+        DockPanel.SetDock(brand, Dock.Top);
+        sidebar.Children.Add(brand);
+        var version = Label("Webrige  0.4.1", 11, false, "#A7C6BF");
+        version.Margin = new Thickness(10, 0, 0, 0);
+        DockPanel.SetDock(version, Dock.Bottom);
+        sidebar.Children.Add(version);
+        var entries = new StackPanel();
+        foreach (var name in new[] { "home", "wechat", "history", "persona", "engine", "voice", "stickers", "diagnostics" })
+        {
+            string key = name;
+            var icon = new TextBlock { Text = pages[key][1], FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 15,
+                                       Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, Foreground = Brush("#A8D9CC") };
+            var label = Label(pages[key][0], 13, true, "#EEF8F4");
+            var nav = Action("", delegate { Navigate(key); }, "Nav");
+            nav.Content = Row(icon, label);
+            nav.Margin = new Thickness(0, 0, 0, 5);
+            navigation[key] = nav;
+            entries.Children.Add(nav);
+        }
+        sidebar.Children.Add(entries);
+        word.Foreground = Brush("#F2F8F6");
+        shell.Children.Add(new Border { Background = Brush("#123330"), Child = sidebar });
+        var work = new DockPanel { LastChildFill = true };
+        Grid.SetColumn(work, 1);
+        var header = new DockPanel { Margin = new Thickness(26, 0, 26, 0), LastChildFill = true };
+        topState.FontSize = 12;
+        topState.Foreground = Brush("#235F55");
+        topState.VerticalAlignment = VerticalAlignment.Center;
+        var station = new Border { CornerRadius = new CornerRadius(14), Background = Brush("#E2F2EB"), Padding = new Thickness(10, 5, 10, 5),
+                                   Child = topState, VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(station, Dock.Right);
+        header.Children.Add(station);
+        pageTitle.FontWeight = FontWeights.SemiBold;
+        pageTitle.FontSize = 14;
+        pageTitle.VerticalAlignment = VerticalAlignment.Center;
+        header.Children.Add(pageTitle);
+        var top = new Border { Background = Brush("#F9FCFA"), BorderBrush = Brush("#E0EBE7"), BorderThickness = new Thickness(0, 0, 0, 1), Height = 58, Child = header };
+        DockPanel.SetDock(top, Dock.Top);
+        work.Children.Add(top);
+        work.Children.Add(viewport);
+        shell.Children.Add(work);
+        return shell;
+    }
+
+    private void Navigate(string key)
+    {
+        currentPage = key;
+        pageTitle.Text = pages[key][0];
+        foreach (var nav in navigation) nav.Value.Background = Brush(nav.Key == key ? "#24554F" : "#00FFFFFF");
+        viewport.Children.Clear();
+        contactPicker = null;
+        contactSearch = null;
+        approvalPicker = null;
+        approvalSearch = null;
+        conversationPanel = null;
+        bridgeValue = engineValue = null;
+        diagnosticBox = null;
+        bridgeStart = bridgeStop = bridgeRestart = null;
+        modelPicker = reasoningPicker = null;
+        voiceDevicePicker = null;
+        UIElement body;
+        switch (key)
+        {
+            case "persona": body = PersonaPage(); break;
+            case "wechat": body = WeChatPage(); break;
+            case "history": body = HistoryPage(); break;
+            case "engine": body = EnginePage(); break;
+            case "voice": body = VoicePage(); break;
+            case "stickers": body = StickersPage(); break;
+            case "diagnostics": body = DiagnosticPage(); break;
+            default: body = HomePage(); break;
+        }
+        viewport.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                                                 Padding = new Thickness(25, 23, 25, 12), HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+        Status();
+    }
+
+    private static StackPanel Page(string title, string subtitle)
+    {
+        return Column(Label(title, 27, true), Gap(5), Label(subtitle, 13, false, "#52686B"), Gap(18));
+    }
+
+    private void Status()
+    {
+        topState.Text = "微信桥接  ·  " + bridgeStatus;
+        if (bridgeValue != null) bridgeValue.Text = bridgeStatus;
+        if (engineValue != null) engineValue.Text = engineStatus;
+        if (bridgeStart != null) bridgeStart.IsEnabled = bridgeState == "stopped";
+        if (bridgeStop != null) bridgeStop.IsEnabled = bridgeState == "starting" || bridgeState == "running";
+        if (bridgeRestart != null) bridgeRestart.IsEnabled = bridgeState == "running";
+    }
+
+    private UIElement HomePage()
+    {
+        var wrap = Page("工作台", "启动微信桥接，或先和你设定的助理试聊。");
+        var identity = Persona();
+        var hero = new Grid();
+        hero.ColumnDefinitions.Add(new ColumnDefinition());
+        hero.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var title = Label(Text(identity, "name", "小澄"), 28, true, "#F6FFFC");
+        var description = Label(Text(identity, "personality", "亲切、好奇，有自己的想法。"), 13, false, "#D2F0E7");
+        hero.Children.Add(Column(title, Gap(5), description));
+        var personaButton = Action("调整人设", delegate { Navigate("persona"); });
+        personaButton.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(personaButton, 1);
+        hero.Children.Add(personaButton);
+        var heroCard = Card(hero, "#14574F");
+        heroCard.Background = new LinearGradientBrush(Color.FromRgb(18, 65, 60), Color.FromRgb(16, 101, 83), 18);
+        heroCard.Padding = new Thickness(23, 19, 18, 19);
+        wrap.Children.Add(heroCard);
+        bridgeValue = Label(bridgeStatus, 20, true);
+        engineValue = Label(engineStatus, 20, true);
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(13) });
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        bridgeStart = Action("启动桥接", Attach, "AccentAction");
+        var left = Card(Column(Label("微信桥接", 12, true, "#52686B"), Gap(4), bridgeValue, Gap(10),
+                               Row(bridgeStart, Action("管理桥接", delegate { Navigate("wechat"); }))));
+        var right = Card(Column(Label("DeepSeek Harness", 12, true, "#52686B"), Gap(4), engineValue, Gap(10),
+                                Action("选择模型与推理", delegate { Navigate("engine"); })));
+        Grid.SetColumn(right, 2);
+        row.Children.Add(left);
+        row.Children.Add(right);
+        wrap.Children.Add(row);
+        var draft = Editor("", false);
+        draft.ToolTip = "输入一句话，试聊内容只显示在这里";
+        var composer = new DockPanel { LastChildFill = true };
+        Action send = delegate { if (!String.IsNullOrWhiteSpace(draft.Text) && Send(Record("type", "preview", "text", draft.Text.Trim()))) draft.Clear(); };
+        var sendButton = Action("发送", send, "AccentAction");
+        sendButton.Margin = new Thickness(10, 0, 0, 0);
+        DockPanel.SetDock(sendButton, Dock.Right);
+        composer.Children.Add(sendButton);
+        composer.Children.Add(draft);
+        draft.KeyDown += delegate(object sender, KeyEventArgs args) { if (args.Key == Key.Enter) { args.Handled = true; send(); } };
+        wrap.Children.Add(Card(Column(Label("本机试聊", 16, true), Gap(3), Label("试聊不会发到微信。", 12, false, "#52686B"), Gap(8),
+                                      ConversationArea(156), Gap(10), composer)));
+        RenderHistory(PreviewId);
+        Send(Record("type", "history", "chat", PreviewId), false);
+        return wrap;
+    }
+
+    private static TextBox Editor(string text, bool multi, double height = 70)
+    {
+        return new TextBox { Text = text, AcceptsReturn = multi, Height = multi ? height : Double.NaN,
+                             VerticalScrollBarVisibility = multi ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled };
+    }
+
+    private static void Field(StackPanel page, string label, Control input)
+    {
+        page.Children.Add(Label(label, 13, true));
+        page.Children.Add(Gap(5));
+        page.Children.Add(input);
+        page.Children.Add(Gap(12));
+    }
+
+    private UIElement PersonaPage(bool verifyPresets = false)
+    {
+        var wrap = Page("人设", "同一套人设用于微信聊天、工具任务和本机试聊。");
+        var current = Persona();
+        var card = new StackPanel();
+        var originals = OriginalPresets().ToList();
+        var builtIn = originals.Concat(Presets()).ToList();
+        var choices = builtIn.Concat(Items(Value(settings, "savedPersonas"))).ToList();
+        var presets = new ComboBox { ItemsSource = choices.Select(row => Text(row, "label")).ToList(), SelectedIndex = -1 };
+        Field(card, "从预设载入", presets);
+        var name = Editor(Text(current, "name"), false);
+        var personality = Editor(Text(current, "personality"), true, 72);
+        var style = Editor(Text(current, "style"), true, 66);
+        var relationship = Editor(Text(current, "relationship"), true, 60);
+        var instructions = Editor(Text(current, "instruction"), true, 82);
+        var age = Editor(Convert.ToString(Value(current, "age") ?? 23), false);
+        var job = Editor(Text(current, "job"), false);
+        var looks = Editor(Text(current, "appearance"), true, 62);
+        var background = Editor(Text(current, "background"), true, 62);
+        var owner = Editor(Text(current, "ownerName", "主人"), false);
+        var privateLimit = Editor(Convert.ToString(Value(current, "privateMaxChars") ?? 280), false);
+        var groupLimit = Editor(Convert.ToString(Value(current, "groupMaxChars") ?? 100), false);
+        var emoji = new ComboBox { ItemsSource = new[] { "关", "少", "正常", "多" }, SelectedItem = Text(current, "emoji", "正常") };
+        var proactive = Toggle("主动延伸话题", Preference(current, "proactive", true));
+        var opinions = Toggle("主动表达观点", Preference(current, "opinions", true));
+        var roast = Toggle("对本人使用顶嘴人格", Preference(current, "masterRoast"));
+        var preserved = current;
+        var identityLeft = new StackPanel();
+        Field(identityLeft, "名字", name);
+        Field(identityLeft, "职业", job);
+        Field(identityLeft, "外观", looks);
+        Field(identityLeft, "性格", personality);
+        var identityRight = new StackPanel();
+        Field(identityRight, "年龄", age);
+        Field(identityRight, "背景", background);
+        Field(identityRight, "说话方式", style);
+        var identity = new Grid();
+        identity.ColumnDefinitions.Add(new ColumnDefinition());
+        identity.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        identity.ColumnDefinitions.Add(new ColumnDefinition());
+        Grid.SetColumn(identityRight, 2);
+        identity.Children.Add(identityLeft);
+        identity.Children.Add(identityRight);
+        card.Children.Add(identity);
+        Field(card, "你们的关系和称呼", relationship);
+        Field(card, "对本人的称呼", owner);
+        Field(card, "私聊回复字数", privateLimit);
+        Field(card, "群聊回复字数", groupLimit);
+        Field(card, "颜文字用量", emoji);
+        card.Children.Add(Row(proactive, opinions, roast));
+        card.Children.Add(Gap(8));
+        Field(card, "自定义提示词", instructions);
+        presets.SelectionChanged += delegate
+        {
+            int index = presets.SelectedIndex;
+            if (index < 0) return;
+            var row = choices[index];
+            preserved = row;
+            name.Text = Text(row, "name"); personality.Text = Text(row, "personality"); style.Text = Text(row, "style");
+            relationship.Text = Text(row, "relationship"); instructions.Text = Text(row, "instruction");
+            age.Text = Convert.ToString(Value(row, "age") ?? 23);
+            job.Text = Text(row, "job"); looks.Text = Text(row, "appearance"); background.Text = Text(row, "background");
+            owner.Text = Text(row, "ownerName", "主人");
+            privateLimit.Text = Convert.ToString(Value(row, "privateMaxChars") ?? 280);
+            groupLimit.Text = Convert.ToString(Value(row, "groupMaxChars") ?? 100);
+            emoji.SelectedItem = Text(row, "emoji", "正常");
+            proactive.IsChecked = Preference(row, "proactive", true);
+            opinions.IsChecked = Preference(row, "opinions", true); roast.IsChecked = Preference(row, "masterRoast");
+        };
+        Func<Dictionary<string, object>> currentFields = delegate
+        {
+            var fields = NormalizePersona(preserved, name.Text.Trim());
+            foreach (var kv in Record("label", name.Text.Trim(), "name", name.Text.Trim(), "personality", personality.Text.Trim(),
+                          "style", style.Text.Trim(), "relationship", relationship.Text.Trim(), "instruction", instructions.Text.Trim(),
+                          "age", BoundedInteger(age.Text, 23, 1, 120), "job", job.Text.Trim(), "appearance", looks.Text.Trim(),
+                          "background", background.Text.Trim(), "ownerName", owner.Text.Trim(), "emoji", emoji.SelectedItem as string ?? "正常",
+                          "privateMaxChars", BoundedInteger(privateLimit.Text, 280, 40, 800),
+                          "groupMaxChars", BoundedInteger(groupLimit.Text, 100, 20, 300),
+                          "proactive", proactive.IsChecked == true, "opinions", opinions.IsChecked == true, "masterRoast", roast.IsChecked == true))
+                fields[kv.Key] = kv.Value;
+            return fields;
+        };
+        if (verifyPresets)
+        {
+            if (originals.Count == 0) throw new InvalidDataException("缺少随包的人设预设。");
+            for (int index = 0; index < builtIn.Count; index++)
+            {
+                presets.SelectedIndex = index;
+                var fields = currentFields();
+                foreach (string key in new[] { "job", "appearance", "personality", "background", "style" })
+                {
+                    string actual = Text(fields, key);
+                    if (String.IsNullOrWhiteSpace(actual) || actual != Text(builtIn[index], key))
+                        throw new InvalidDataException("人设预设载入失败：" + Text(builtIn[index], "label") + "/" + key);
+                }
+            }
+        }
+        var saved = Label("", 12, false, "#0F665C");
+        var actions = Row(Action("保存人设", delegate
+        {
+            if (String.IsNullOrWhiteSpace(name.Text)) { saved.Text = "请给助手填写一个名字。"; return; }
+            settings["persona"] = currentFields();
+            if (Save()) saved.Text = "已保存，从下一条消息开始使用。";
+        }, "AccentAction"), Action("导入预设 / 提示词", ImportPersonaPresets), Action("存为我的预设", delegate
+        {
+            if (String.IsNullOrWhiteSpace(name.Text)) { saved.Text = "请填写预设名称。"; return; }
+            var rows = Items(Value(settings, "savedPersonas"));
+            rows.RemoveAll(item => Text(item, "label") == name.Text.Trim());
+            rows.Add(currentFields());
+            settings["savedPersonas"] = rows;
+            if (Save()) Navigate("persona");
+        }));
+        card.Children.Add(actions);
+        card.Children.Add(Row(Action("导出人设", delegate { ExportPersona(currentFields()); })));
+        card.Children.Add(Gap(6));
+        card.Children.Add(saved);
+        wrap.Children.Add(Card(card));
+        return wrap;
+    }
+
+    private static string ContactName(Dictionary<string, object> row)
+    {
+        string remark = Text(row, "remark");
+        return remark.Length == 0 ? Text(row, "name", "微信会话") : remark;
+    }
+
+    private void FilterContacts()
+    {
+        if (contactPicker == null || contactSearch == null) return;
+        string term = contactSearch.Text.Trim();
+        var previous = contactPicker.SelectedItem as ComboBoxItem;
+        string selected = previous == null ? null : previous.Tag as string;
+        contactPicker.Items.Clear();
+        foreach (var entry in contacts.Where(row => ContactName(row).IndexOf(term, StringComparison.CurrentCultureIgnoreCase) >= 0).Take(250))
+        {
+            string id = Text(entry, "wxid");
+            var item = new ComboBoxItem { Content = (id.EndsWith("@chatroom") ? "群聊  ·  " : "私聊  ·  ") + ContactName(entry), Tag = id };
+            contactPicker.Items.Add(item);
+            if (selected == id) contactPicker.SelectedItem = item;
+        }
+        if (contactPicker.SelectedIndex < 0 && contactPicker.Items.Count > 0) contactPicker.SelectedIndex = 0;
+    }
+
+    private void FilterApprovers()
+    {
+        if (approvalPicker == null || approvalSearch == null) return;
+        var selected = approvalPicker.SelectedItem as ComboBoxItem;
+        var saved = Value(settings, "approvalContact") as Dictionary<string, object>;
+        string identifier = selected == null ? Text(saved, "id") : selected.Tag as string;
+        string query = approvalSearch.Text.Trim();
+        approvalPicker.Items.Clear();
+        foreach (var contact in contacts.Where(row =>
+        {
+            string id = Text(row, "wxid");
+            return account.Length > 0 && id.Length > 0 && id != account && id != "filehelper" &&
+                !id.EndsWith("@chatroom") && !Object.Equals(Value(row, "isGroup"), true) &&
+                ContactName(row).IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0;
+        }).Take(250))
+        {
+            string id = Text(contact, "wxid");
+            var item = new ComboBoxItem { Content = ContactName(contact), Tag = id };
+            approvalPicker.Items.Add(item);
+            if (identifier == id) approvalPicker.SelectedItem = item;
+        }
+    }
+
+    private UIElement ApprovalCard()
+    {
+        var saved = Value(settings, "approvalContact") as Dictionary<string, object>;
+        string label = Text(saved, "name", "尚未设置");
+        var card = Column(Label("越权操作的微信确认", 16, true), Gap(5),
+            Label("选你的个人微信号。需要额外权限时，Webrige 会私聊这个账号，回复「是」就能允许这一次。", 12, false, "#52686B"),
+            Gap(10), Label("当前接收人 · " + label, 13, true), Gap(8));
+        approvalSearch = Editor("", false);
+        approvalPicker = new ComboBox();
+        approvalSearch.TextChanged += delegate { FilterApprovers(); };
+        Field(card, "搜索联系人", approvalSearch);
+        Field(card, "授权接收人", approvalPicker);
+        card.Children.Add(Row(Action("保存接收人", delegate
+        {
+            var item = approvalPicker.SelectedItem as ComboBoxItem;
+            if (item == null || account.Length == 0) { Log("请连接微信后选择一个私聊联系人。"); return; }
+            settings["approvalContact"] = Record("id", item.Tag, "name", item.Content, "account", account);
+            if (Save()) Navigate("wechat");
+        }, "AccentAction"), Action("清除接收人", delegate
+        {
+            settings.Remove("approvalContact");
+            if (Save()) Navigate("wechat");
+        })));
+        FilterApprovers();
+        return Card(card);
+    }
+
+    private UIElement WeChatPage()
+    {
+        var page = Page("微信桥接", "管理桌面微信的收发、接入会话与微信授权。");
+        bridgeValue = Label(bridgeStatus, 18, true);
+        bridgeStart = Action("启动桥接", Attach, "AccentAction");
+        bridgeStop = Action("停止桥接", delegate { BridgeCommand("detach"); });
+        bridgeRestart = Action("重启桥接", delegate { BridgeCommand("restart_bridge"); });
+        page.Children.Add(Card(Column(Label("桥接状态", 12, true, "#52686B"), Gap(4), bridgeValue, Gap(10), Row(bridgeStart, bridgeStop, bridgeRestart))));
+        var controls = Column(Label("接入一个聊天", 16, true), Gap(10));
+        contactSearch = Editor("", false);
+        contactPicker = new ComboBox();
+        Field(controls, "搜索联系人或群名", contactSearch);
+        Field(controls, "选择聊天", contactPicker);
+        contactSearch.TextChanged += delegate { FilterContacts(); };
+        var groupMode = new ComboBox { ItemsSource = new[] { "被 @ 时回复", "收到消息就回复" }, SelectedIndex = 0 };
+        Field(controls, "群聊回复方式", groupMode);
+        var action = Action("接入聊天", delegate
+        {
+            var item = contactPicker.SelectedItem as ComboBoxItem;
+            if (item == null) { Log("微信连接后会加载联系人和群聊。"); return; }
+            string id = item.Tag as string;
+            var contact = contacts.FirstOrDefault(row => Text(row, "wxid") == id);
+            var rows = Routes();
+            rows.RemoveAll(row => Text(row, "id") == id && Text(row, "account", account) == account);
+            rows.Add(Record("id", id, "name", ContactName(contact), "account", account, "enabled", true,
+                            "mode", id.EndsWith("@chatroom") && groupMode.SelectedIndex == 0 ? "at" : "auto"));
+            settings["routes"] = rows;
+            if (Save()) { Log("已接入「" + ContactName(contact) + "」。"); Navigate("wechat"); }
+        }, "AccentAction");
+        controls.Children.Add(action);
+        var sections = new Grid();
+        sections.ColumnDefinitions.Add(new ColumnDefinition());
+        sections.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+        sections.ColumnDefinitions.Add(new ColumnDefinition());
+        var approval = ApprovalCard();
+        Grid.SetColumn(approval, 2);
+        sections.Children.Add(Card(controls));
+        sections.Children.Add(approval);
+        page.Children.Add(sections);
+        var momentsToggle = Toggle("允许本人从微信私聊指令发布文字朋友圈", Preference(settings, "momentsEnabled"));
+        momentsToggle.Click += delegate { settings["momentsEnabled"] = momentsToggle.IsChecked == true; Save(); };
+        page.Children.Add(Card(Column(Label("附件和朋友圈", 16, true), Gap(8),
+            Label("在已接入聊天里发图片或文件，再说怎么处理。成果可以作为附件发回原聊天。", 13, false, "#52686B"),
+            Gap(8), momentsToggle,
+            Label("本人账号使用右侧设置的微信授权接收人。发布结果会在微信和诊断页显示。", 12, false, "#52686B"))));
+        FilterContacts();
+        var entries = Column(Label("已接入", 16, true), Gap(10));
+        var configured = Routes();
+        if (configured.Count == 0) entries.Children.Add(Label("还没有接入的聊天。", 13, false, "#52686B"));
+        foreach (var route in configured)
+        {
+            var captured = route;
+            string id = Text(captured, "id");
+            string name = Text(captured, "name", "微信会话");
+            bool enabled = !Object.Equals(Value(captured, "enabled"), false);
+            var mode = Text(captured, "mode") == "at" ? "群聊 · @ 回复" : id.EndsWith("@chatroom") ? "群聊 · 自动回复" : "私聊 · 自动回复";
+            var details = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
+            var buttons = Row(Action(enabled ? "暂停" : "恢复", delegate { captured["enabled"] = !enabled; settings["routes"] = configured; if (Save()) Navigate("wechat"); }),
+                              Action("记录", delegate { historyChat = id; Navigate("history"); }));
+            DockPanel.SetDock(buttons, Dock.Right);
+            details.Children.Add(buttons);
+            details.Children.Add(Column(Label(name, 14, true), Label(enabled ? mode : "已暂停", 12, false, "#52686B")));
+            entries.Children.Add(details);
+        }
+        page.Children.Add(Card(entries));
+        return page;
+    }
+
+    private UIElement ConversationArea(double height)
+    {
+        conversationPanel = new StackPanel();
+        conversationScroll = new ScrollViewer { Content = conversationPanel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Height = height };
+        return conversationScroll;
+    }
+
+    private void RenderHistory(string chat)
+    {
+        if (conversationPanel == null) return;
+        conversationPanel.Children.Clear();
+        List<Dictionary<string, object>> items;
+        if (!histories.TryGetValue(chat, out items) || items.Count == 0)
+        {
+            conversationPanel.Children.Add(Label(chat == PreviewId ? "发一句话试试当前人设。" : "这里会显示接入后的聊天记录。", 12, false, "#617A75"));
+            return;
+        }
+        foreach (var row in items)
+        {
+            string text = Text(row, "text");
+            string reply = Text(row, "reply");
+            conversationPanel.Children.Add(Bubble(Text(row, "sender", "微信联系人"), text, "#E4F2EC", true));
+            if (reply.Length != 0)
+                conversationPanel.Children.Add(Bubble(Text(row, "state") == "failed" ? "引擎状态" : Text(Persona(), "name", "助理"), reply, "#F2F5F7", false));
+            else if (Text(row, "state") == "queued" || Text(row, "state") == "running")
+                conversationPanel.Children.Add(Label("正在处理…", 12, false, "#52686B"));
+        }
+        conversationScroll.ScrollToEnd();
+    }
+
+    private static Border Bubble(string author, string text, string color, bool right)
+    {
+        var bubble = new Border { Background = Brush(color), CornerRadius = new CornerRadius(10), Padding = new Thickness(11, 7, 11, 8),
+                                  Margin = new Thickness(2, 2, 13, 7), MaxWidth = 530,
+                                  HorizontalAlignment = right ? HorizontalAlignment.Right : HorizontalAlignment.Left };
+        bubble.Child = Column(Label(author, 11, true, "#52686B"), Label(text));
+        return bubble;
+    }
+
+    private UIElement HistoryPage()
+    {
+        var page = Page("聊天记录", "查看绑定后的对话，为不同会话记住不同的信息。");
+        var choices = new ComboBox();
+        choices.Items.Add(new ComboBoxItem { Content = "本机试聊", Tag = PreviewId });
+        foreach (var route in Routes()) choices.Items.Add(new ComboBoxItem { Content = Text(route, "name", "微信会话"), Tag = Text(route, "id") });
+        choices.SelectedItem = choices.Items.Cast<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == historyChat) ?? choices.Items[0];
+        historyChat = (string)((ComboBoxItem)choices.SelectedItem).Tag;
+        var panel = Column(choices, Gap(14), ConversationArea(288));
+        page.Children.Add(Card(panel));
+        var memory = Value(settings, "memory") as Dictionary<string, object> ?? new Dictionary<string, object>();
+        var notes = Editor(Text(memory, historyChat), true, 82);
+        choices.SelectionChanged += delegate
+        {
+            historyChat = ((ComboBoxItem)choices.SelectedItem).Tag as string;
+            notes.Text = Text(memory, historyChat);
+            RenderHistory(historyChat);
+            Send(Record("type", "history", "chat", historyChat), false);
+        };
+        var marker = Label("", 12, false, "#0F665C");
+        page.Children.Add(Card(Column(Label("这个会话要记住的事", 16, true), Gap(8), notes, Gap(10), Row(Action("保存记忆", delegate
+        {
+            memory[historyChat] = notes.Text.Trim(); settings["memory"] = memory;
+            if (Save()) marker.Text = "已更新该会话的长期记忆。";
+        }, "AccentAction"), Action("清空此处聊天记录", delegate
+        {
+            if (MessageBox.Show(this, "清空 Webrige 中这个会话的历史，并从新的 Harness 会话继续？", "清空聊天记录", MessageBoxButton.YesNo) == MessageBoxResult.Yes)
+                Send(Record("type", "forget", "chat", historyChat));
+        })), Gap(6), marker)));
+        RenderHistory(historyChat);
+        Send(Record("type", "history", "chat", historyChat), false);
+        return page;
+    }
+
+    private UIElement EnginePage()
+    {
+        var page = Page("模型与推理", "选择 Harness 当前可用的模型、推理程度和工作区。");
+        var profile = Column(Label("当前引擎", 19, true), Gap(5));
+        var engineChoices = new ComboBox();
+        engineChoices.Items.Add(new ComboBoxItem { Content = "DeepSeek Harness", Tag = "deepseek", IsSelected = true });
+        engineChoices.Items.Add(new ComboBoxItem { Content = "Codex · 接口预留", Tag = "codex", IsEnabled = false });
+        engineChoices.Items.Add(new ComboBoxItem { Content = "豆包 · 接口预留", Tag = "doubao", IsEnabled = false });
+        engineChoices.Items.Add(new ComboBoxItem { Content = "WorkBody · 接口预留", Tag = "workbody", IsEnabled = false });
+        Field(profile, "引擎", engineChoices);
+        engineValue = Label(engineStatus, 13, false, "#52686B");
+        profile.Children.Add(engineValue);
+        profile.Children.Add(Gap(13));
+        AddModelControls(profile);
+        var workspaces = new ComboBox();
+        workspaces.Items.Add(new ComboBoxItem { Content = "跟随 Harness 默认工作区", Tag = "" });
+        string saved = Text(settings, "workspace");
+        foreach (var project in projects) workspaces.Items.Add(new ComboBoxItem { Content = Text(project, "title"), ToolTip = Text(project, "path"), Tag = Text(project, "path") });
+        if (saved.Length > 0 && !workspaces.Items.Cast<ComboBoxItem>().Any(item => (string)item.Tag == saved))
+            workspaces.Items.Add(new ComboBoxItem { Content = new DirectoryInfo(saved).Name, ToolTip = saved, Tag = saved });
+        workspaces.SelectedItem = workspaces.Items.Cast<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == saved) ?? workspaces.Items[0];
+        Field(profile, "工作区", workspaces);
+        var mode = new ComboBox { ItemsSource = new[] { "只读查阅", "允许在工作区编辑" }, SelectedIndex = Text(settings, "permission") == "read-only" ? 0 : 1 };
+        Field(profile, "工作区权限", mode);
+        var hint = Label("", 12, false, "#0F665C");
+        profile.Children.Add(Row(Action("保存", delegate
+        {
+            settings["workspace"] = ((ComboBoxItem)workspaces.SelectedItem).Tag as string;
+            settings["engine"] = ((ComboBoxItem)engineChoices.SelectedItem).Tag as string;
+            settings["permission"] = mode.SelectedIndex == 1 ? "workspace-write" : "read-only";
+            SaveModelChoice();
+            if (Save()) hint.Text = "已保存，下次对话时使用。";
+        }, "AccentAction"), Action("刷新 Harness 工作区", delegate { Send(Record("type", "catalog")); })));
+        profile.Children.Add(Gap(7));
+        profile.Children.Add(hint);
+        page.Children.Add(Card(profile));
+        var advanced = new Expander { Header = "高级设置", Padding = new Thickness(3) };
+        var values = Column(Gap(10), Label(harnessPath.Length > 0 ? harnessPath : "尚未检测到 DeepSeek Harness。", 12, false, "#52686B"), Gap(10));
+        values.Children.Add(Row(Action("选择 Harness 程序", delegate
+        {
+            var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "DeepSeek Harness|DeepSeek Harness.exe", CheckFileExists = true };
+            if (dialog.ShowDialog(this) == true) { settings["harness"] = dialog.FileName; if (Save()) Send(Record("type", "catalog")); }
+        }), Action("选择其他目录", delegate
+        {
+            using (var dialog = new Forms.FolderBrowserDialog { ShowNewFolderButton = false, Description = "选择 Harness 工作区" })
+                if (dialog.ShowDialog() == Forms.DialogResult.OK) { settings["workspace"] = dialog.SelectedPath; if (Save()) Navigate("engine"); }
+        })));
+        advanced.Content = values;
+        page.Children.Add(Card(advanced));
+        return page;
+    }
+
+    private UIElement DiagnosticPage()
+    {
+        var page = Page("诊断", "查看微信连接、Harness 请求和消息回传的运行状态。");
+        diagnosticBox = Editor(String.Join(Environment.NewLine, activity), true, 390);
+        diagnosticBox.IsReadOnly = true;
+        page.Children.Add(Card(Row(Action("运行自检", delegate { Send(Record("type", "diagnostic_check")); }, "AccentAction"),
+            Action("打开日志目录", delegate
+            {
+                try
+                {
+                    string folder = Path.Combine(state, "diagnostics");
+                    Directory.CreateDirectory(folder);
+                    Process.Start("explorer.exe", Quoted(folder));
+                }
+                catch (Exception) { Log("无法打开日志目录。"); }
+            }))));
+        page.Children.Add(Card(Column(Label("运行记录", 16, true), Gap(9), diagnosticBox)));
+        return page;
+    }
+
+    private void Log(string text)
+    {
+        activity.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + text);
+        if (activity.Count > 160) activity.RemoveAt(0);
+        if (diagnosticBox != null) { diagnosticBox.Text = String.Join(Environment.NewLine, activity); diagnosticBox.ScrollToEnd(); }
+    }
+
+    private void Attach()
+    {
+        if (bridgeState != "stopped") return;
+        if (!Save()) return;
+        if (service == null) { attachPending = true; StartService(); }
+        if (service == null || !Send(Record("type", "attach"))) return;
+        attachPending = false;
+        SetBridgeState("starting");
+        Status();
+    }
+
+    private static string Quoted(string value) { return "\"" + value.TrimEnd('\\') + "\""; }
+
+    private void StartService()
+    {
+        if (service != null) return;
+        if (!VerifyRuntime(false))
+        {
+            Log("Python 运行库不完整。请从完整的 Webrige 安装目录启动，或重新安装。");
+            engineStatus = "运行库不完整";
+            Status();
+            return;
+        }
+        try
+        {
+            var start = new ProcessStartInfo(Path.Combine(root, "python", "python.exe"), "-B -u " + Quoted(Path.Combine(root, "webrige.py")) + " --state " + Quoted(state));
+            start.WorkingDirectory = root;
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            start.RedirectStandardInput = start.RedirectStandardOutput = start.RedirectStandardError = true;
+            start.StandardOutputEncoding = start.StandardErrorEncoding = Encoding.UTF8;
+            start.EnvironmentVariables["PYTHONUTF8"] = "1";
+            var child = new Process { StartInfo = start, EnableRaisingEvents = true };
+            child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args)
+            {
+                if (!String.IsNullOrEmpty(args.Data)) Dispatcher.BeginInvoke(new Action(delegate { ReadEvent(args.Data); }));
+            };
+            child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args)
+            {
+                if (!String.IsNullOrEmpty(args.Data)) Dispatcher.BeginInvoke(new Action(delegate { Log("本地服务输出诊断。请检查安装和运行权限。"); }));
+            };
+            child.Exited += delegate { Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (service != child) return;
+                service = null; child.Dispose(); SetBridgeState("stopped"); Status();
+                if (!closing) Log("Webrige 本地服务已停止。");
+            })); };
+            child.Start();
+            service = child;
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+        }
+        catch (Exception) { Log("无法启动本地服务，请重新安装 Webrige。"); }
+    }
+
+    private bool Send(Dictionary<string, object> command, bool showError = true)
+    {
+        try
+        {
+            if (service == null || service.HasExited) return false;
+            var bytes = Encoding.UTF8.GetBytes(json.Serialize(command) + "\n");
+            service.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+            service.StandardInput.BaseStream.Flush();
+            return true;
+        }
+        catch (Exception)
+        {
+            if (showError) Log("本地服务暂时不可用。");
+            return false;
+        }
+    }
+
+    private void ReadEvent(string data)
+    {
+        try
+        {
+            var item = json.Deserialize<Dictionary<string, object>>(data);
+            switch (Text(item, "event"))
+            {
+                case "catalog":
+                    harnessPath = Text(item, "harness");
+                    engineStatus = harnessPath.Length > 0 ? "已检测到 Harness" : "尚未检测到";
+                    projects.Clear(); projects.AddRange(Items(Value(item, "workspaces")));
+                    if (currentPage == "engine") Navigate("engine");
+                    if (attachPending) Attach();
+                    Status();
+                    Send(Record("type", "history", "chat", PreviewId), false);
+                    break;
+                case "engine":
+                    engineStatus = "已连接"; Status(); Log(Text(item, "message")); break;
+                case "bridge":
+                    SetBridgeState(Text(item, "state", Object.Equals(Value(item, "ready"), true) ? "running" : "stopped"));
+                    Status(); Log(Text(item, "message"));
+                    if (currentPage == "history") Send(Record("type", "history", "chat", historyChat), false);
+                    break;
+                case "model_catalog": ApplyModelCatalog(item); break;
+                case "voice_catalog": ApplyVoiceCatalog(item); break;
+                case "asr_test": MessageBox.Show(this, Text(item, "message"), "语音识别测试"); break;
+                case "voice_preview":
+                    string sample = Text(item, "path");
+                    if (sample.Length == 0) { MessageBox.Show(this, Text(item, "error"), "音色试听"); break; }
+                    if (voiceSample != null) voiceSample.Dispose();
+                    voiceSample = new System.Media.SoundPlayer(new MemoryStream(File.ReadAllBytes(sample)));
+                    try { voiceSample.Load(); File.Delete(sample); voiceSample.Play(); }
+                    catch (Exception) { MessageBox.Show(this, "无法播放试听音频。", "音色试听"); }
+                    break;
+                case "contacts":
+                    account = Text(item, "account");
+                    contacts.Clear(); contacts.AddRange(Items(Value(item, "items")));
+                    FilterContacts();
+                    FilterApprovers();
+                    break;
+                case "history":
+                    string chat = Text(item, "chat");
+                    histories[chat] = Items(Value(item, "items"));
+                    if ((currentPage == "home" && chat == PreviewId) || (currentPage == "history" && chat == historyChat)) RenderHistory(chat);
+                    break;
+                case "error":
+                    engineStatus = "等待检查"; Status();
+                    Log(Text(item, "message"));
+                    if (conversationPanel != null && Text(item, "message").Length > 0)
+                        conversationPanel.Children.Add(Label(Text(item, "message"), 12, false, "#9C4542"));
+                    break;
+                case "log": case "tool": Log(Text(item, "message")); break;
+            }
+        }
+        catch (Exception) { Log("无法读取这条本地状态更新。"); }
+    }
+
+    private void StopService()
+    {
+        closing = true;
+        if (service == null) return;
+        Send(Record("type", "stop"), false);
+        try
+        {
+            service.StandardInput.Close();
+            if (!service.WaitForExit(12000)) service.Kill();
+        }
+        catch (InvalidOperationException) { }
+        catch (IOException) { }
+        service.Dispose();
+        service = null;
+    }
+}
