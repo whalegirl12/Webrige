@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from attachments import fingerprint, make_directory
 from conversation import routes, settings_at
 from media_features import asr_runtime, section, sticker_enabled
+from wechat_accounts import account_directory
 sys.path[:0] = [str(ROOT / 'bridge'), str(ROOT / 'examples')]
 
 import engine as bridge
@@ -24,6 +25,7 @@ from app import BridgeRuntime
 import moments
 
 bridge.WEBRIGE_UIA_ONLY = True
+bridge.WEBRIGE_REQUIRE_WINDOW_OWNERSHIP = True
 
 
 # The original bridge paths derive from the installation root. Its mutable files
@@ -55,6 +57,12 @@ moments.MomentsReader = DisabledMoments
 
 
 class WebrigeBridge(BridgeRuntime):
+    def account_send_allowed(self, where, engine=None):
+        selected = account_directory(settings_at(SETTINGS))
+        if not selected or selected != self.db.account or not super().account_send_allowed(where, engine):
+            return False
+        return self._window_account_matches(self.ACCOUNT.get('pid')) is True
+
     def attachment_kind(self, msg):
         if msg.get('type') == '图片':
             return 'image'
@@ -180,8 +188,20 @@ class WebrigeBridge(BridgeRuntime):
         pass
 
     def contacts_sync_once(self):
+        from contacts_sync import payload
+
         while True:
-            super().contacts_sync_once()
+            try:
+                data = payload(self.db, int(time.time() * 1000))
+                data['account_dir'] = self.db.account
+                recent = {item['username']: index for index, item in enumerate(self.db.get_sessions(limit=400) or [])
+                          if item.get('username')}
+                data['items'].sort(key=lambda item: recent.get(item['wxid'], len(recent)))
+                base = self.bot_url.rsplit('/webhook', 1)[0]
+                bridge.LOCAL_HTTP.post(base + '/api/wechat/contacts/sync', json=data, timeout=15,
+                                       headers={'x-bot-token': self.token, 'x-whale-bridge': '1'})
+            except (OSError, RuntimeError, ValueError):
+                pass
             time.sleep(45)
 
     def sticker_test_loop(self):

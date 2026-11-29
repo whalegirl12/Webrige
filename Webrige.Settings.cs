@@ -28,6 +28,7 @@ internal sealed partial class WorkspaceWindow
 
     private void BridgeCommand(string request)
     {
+        if (request == "restart_bridge" && SelectedAccount.Length == 0) { Attach(); return; }
         if (request == "restart_bridge" && !Save()) return;
         if (Send(Record("type", request))) { SetBridgeState("stopping"); Status(); }
     }

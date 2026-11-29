@@ -18,6 +18,7 @@ from attachments import bounded_file, copy_attachment, make_directory, media_ite
 from media_features import choose_sticker, choose_voice, sticker_enabled, voice_config
 from persona_engine import compose
 from reply_format import wechat_bubbles
+from wechat_accounts import account_directory, account_wxid
 
 
 PREVIEW = '@webrige-preview'
@@ -94,7 +95,8 @@ def routes(settings, account=''):
         items = [{'id': chat, 'name': '已接入的会话', 'sender': sender,
                   'mode': 'at' if chat.endswith('@chatroom') else 'auto'}] if isinstance(chat, str) and chat and sender else []
     return {row['id']: row for row in items if isinstance(row, dict) and isinstance(row.get('id'), str)
-            and row['id'] and row.get('mode', 'auto') in MODES and (not row.get('account') or row['account'] == account)}
+            and row['id'] and row.get('mode', 'auto') in MODES
+            and account and row.get('account') == account}
 
 
 class Store:
@@ -324,6 +326,8 @@ class ConversationService:
         self.wake = threading.Event()
         self.account = ''
         self.ready = False
+        self.bridge_binding = ('', '')
+        self.bridge_health = {}
         self.harness = None
         self.permission_lock = threading.Lock()
         self.pending_permission = None
@@ -337,8 +341,22 @@ class ConversationService:
         settings = settings if settings is not None else settings_at(self.settings_path)
         return {key: row for key, row in routes(settings, self.account).items() if row.get('enabled', True)}
 
+    def bind_bridge(self, directory='', token=''):
+        self.ready = False
+        self.bridge_binding = (directory, token)
+        self.account = account_wxid(directory)
+        self.bridge_health = {}
+        self.wake.set()
+
+    def accepts_bridge(self, settings):
+        directory, token = self.bridge_binding
+        return bool(directory and token and directory == account_directory(settings) and not self.stop.is_set())
+
     def approval_contact(self, settings):
-        contact = settings.get('approvalContact')
+        saved = settings.get('approvalContacts') or {}
+        contact = saved.get(self.account) if isinstance(saved, dict) else None
+        if contact is None:
+            contact = settings.get('approvalContact')
         if not isinstance(contact, dict) or not self.account or contact.get('account') != self.account:
             return ''
         identifier = clean(contact.get('id'), 180)
@@ -387,6 +405,8 @@ class ConversationService:
         if not all((chat, sender, source, text, account)) or account != self.account or sender == account:
             return
         settings = settings_at(self.settings_path)
+        if not self.accepts_bridge(settings):
+            return
         if self.decide_permission(self.approval_contact(settings), account, chat, sender, source, text,
                                   data.get('created_at')):
             return
@@ -449,7 +469,8 @@ class ConversationService:
         with self.action_lock:
             row = self.current_turn
             settings = settings_at(self.settings_path)
-            active_wechat = bool(row and self.ready and row['account'] == self.account and row['chat'] in self.active(settings))
+            active_wechat = bool(row and self.ready and self.accepts_bridge(settings)
+                                 and row['account'] == self.account and row['chat'] in self.active(settings))
             if name == 'computer_info':
                 if (not row or self.stop.is_set() or not (active_wechat or row['chat'] == PREVIEW)
                         or not CPU_REQUEST.search(row['text'])):
@@ -569,9 +590,9 @@ class ConversationService:
         return result
 
     def publish(self, chat):
-        account = 'local' if chat == PREVIEW else self.account
+        account = 'local' if chat == PREVIEW else account_wxid(account_directory(settings_at(self.settings_path)))
         if account:
-            self.emit('history', chat=chat, items=self.store.history(account, chat))
+            self.emit('history', account=account, chat=chat, items=self.store.history(account, chat))
 
     def permission(self, params):
         options = params.get('options') or []
@@ -584,7 +605,7 @@ class ConversationService:
         settings = settings_at(self.settings_path)
         contact = self.approval_contact(settings)
         account = self.account
-        if not self.ready or not contact:
+        if not self.ready or not contact or not self.accepts_bridge(settings):
             self.emit('log', message='有一项操作需要额外权限。请先在「微信会话」设置授权接收人并连接微信。')
             return reject_id
         call = params.get('toolCall') or {}
@@ -622,7 +643,7 @@ class ConversationService:
                     break
             current = settings_at(self.settings_path)
             authorized = request['accepted'] and not self.stop.is_set() and self.account == account and self.ready
-            authorized = authorized and self.approval_contact(current) == contact
+            authorized = authorized and self.accepts_bridge(current) and self.approval_contact(current) == contact
             authorized = authorized and (row['chat'] == PREVIEW or row['chat'] in self.active(current))
             if authorized:
                 return allow.get('optionId')
@@ -637,9 +658,11 @@ class ConversationService:
         chat = clean(command.get('chat'), 180)
         if kind == 'history' and chat:
             self.publish(chat)
-        elif kind == 'forget' and chat and (chat == PREVIEW or self.account):
-            self.store.forget('local' if chat == PREVIEW else self.account, chat)
-            self.publish(chat)
+        elif kind == 'forget' and chat:
+            account = 'local' if chat == PREVIEW else account_wxid(account_directory(settings_at(self.settings_path)))
+            if account:
+                self.store.forget(account, chat)
+                self.publish(chat)
         elif kind == 'preview' and (text := clean(command.get('text'), 5000)):
             if self.store.add('local', PREVIEW, secrets.token_hex(12), '我', text):
                 self.wake.set()
@@ -663,19 +686,25 @@ class ConversationService:
                     self.emit('model_catalog', generation=generation,
                               error=str(error) if isinstance(error, AcpError) else '无法读取 Harness 的模型列表。')
                 continue
-            row = self.store.next(self.account)
+            row = self.store.next(self.account if self.ready else '')
             if not row:
                 self.wake.wait(0.5)
                 continue
             settings = settings_at(self.settings_path)
-            if row['chat'] != PREVIEW and row['chat'] not in self.active(settings):
+            if row['chat'] != PREVIEW and (row['account'] != self.account or not self.accepts_bridge(settings)
+                                           or row['chat'] not in self.active(settings)):
                 self.store.finish(row, '', 'cancelled')
                 continue
             self.publish(row['chat'])
             self.emit('log', stage='engine', status='started', turn=row['id'],
                       message='正在处理微信会话。' if row['chat'] != PREVIEW else '正在处理本机试聊。')
             details_row = json.loads(row['details'])
-            memory = clean((settings.get('memory') or {}).get(row['chat']), 4000)
+            notes = (settings.get('accountMemory') or {}).get(row['account'], {})
+            if row['chat'] not in notes:
+                owners = {item.get('account') for item in settings.get('routes', []) if item.get('id') == row['chat']}
+                if row['chat'] == PREVIEW or owners == {row['account']}:
+                    notes = settings.get('memory') or {}
+            memory = clean(notes.get(row['chat']), 4000)
             owner = self.owner_turn(settings, row)
             group = row['chat'].endswith('@chatroom')
             voice_settings = voice_config(settings)
@@ -776,32 +805,41 @@ class ConversationService:
             return 200, self.tool_action(data)
         if method == 'POST' and path == '/api/bridge/heartbeat':
             account = clean(data.get('account_wxid'), 180)
-            if self.account != account or self.ready != bool(data.get('listener')):
-                self.account, self.ready = account, bool(account and data.get('listener'))
+            directory = clean(data.get('account'), 180)
+            valid = self.accepts_bridge(settings_at(self.settings_path)) and directory == self.bridge_binding[0] and account == self.account
+            if not valid:
+                return 409, {'ok': False}
+            ready = data.get('listener') is True
+            health = {'account': account, 'accountDir': directory, 'accountName': clean(data.get('account_nick'), 100),
+                      'windowVerified': data.get('account_ok') is True, 'uiaReady': data.get('uia') is True}
+            if self.ready != ready or health != self.bridge_health:
+                self.ready, self.bridge_health = ready, health
                 self.emit('bridge', ready=self.ready, state='running' if self.ready else 'starting',
-                          message='微信桥接运行中' if self.ready else '正在等待微信')
+                          message='微信桥接运行中' if self.ready else '正在等待微信', **health)
                 self.wake.set()
             return 200, {'ok': True}
         if method == 'POST' and path == '/api/wechat/contacts/sync':
             account = clean(data.get('account'), 180)
-            if self.account in ('', account) and account and isinstance(data.get('items'), list):
-                self.emit('contacts', account=account, items=data['items'][:5000])
+            if (self.accepts_bridge(settings_at(self.settings_path)) and account == self.account
+                    and clean(data.get('account_dir'), 180) == self.bridge_binding[0]
+                    and isinstance(data.get('items'), list)):
+                self.emit('contacts', account=account, accountDir=self.bridge_binding[0], items=data['items'][:5000])
             return 200, {'ok': True}
         if method == 'POST' and path == '/api/wechat/send-permission':
             chat = data.get('chatId')
             settings = settings_at(self.settings_path)
-            allow = bool(self.ready and chat and not self.stop.is_set() and
+            allow = bool(self.ready and chat and self.accepts_bridge(settings) and
                          (chat in self.active(settings) or chat == self.approval_contact(settings)))
             return 200, {'ok': True, 'allowed': allow, 'reason': '' if allow else 'not_whitelisted'}
         if method == 'GET' and path == '/api/reminders/due':
             settings = settings_at(self.settings_path)
-            item = self.store.take_delivery(self.account, self.active(settings), self.approval_contact(settings)) if self.ready and not self.stop.is_set() else None
+            item = self.store.take_delivery(self.account, self.active(settings), self.approval_contact(settings)) if self.ready and self.accepts_bridge(settings) else None
             return 200, {'ok': True, 'items': [item] if item else [], 'nextDueAt': int(time.time() * 1000) + 1000}
         if method == 'POST' and path == '/api/reminders/permission':
             settings = settings_at(self.settings_path)
             identifier = data.get('id', '')
             item = self.store.media_delivery(self.account, identifier) if isinstance(identifier, str) and self.ready else None
-            allowed = bool(item and not self.stop.is_set() and (
+            allowed = bool(item and self.accepts_bridge(settings) and (
                 item['chat'] == self.approval_contact(settings) if item['purpose'] == 'approval' else
                 item['chat'] in self.active(settings)))
             if allowed and item['purpose'] == 'voice':
@@ -814,7 +852,8 @@ class ConversationService:
         if method == 'POST' and path == '/api/reminders/ack':
             identifier = data.get('id', '')
             status = 'sent' if data.get('ok') is True else 'uncertain' if data.get('uncertain') is True else 'failed'
-            if isinstance(identifier, str) and identifier.isascii() and identifier.isdigit() and len(identifier) < 17:
+            if (self.accepts_bridge(settings_at(self.settings_path)) and isinstance(identifier, str)
+                    and identifier.isascii() and identifier.isdigit() and len(identifier) < 17):
                 chat = self.store.ack(self.account, identifier, status)
                 if chat is not False:
                     if chat:

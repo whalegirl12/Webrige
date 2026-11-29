@@ -21,6 +21,7 @@ from acp_client import find_harness, harness_home, workspaces
 from conversation import ConversationService, Store, matches_token, settings_at
 from engines import ENGINES, EngineRouter
 from media_features import asr_runtime, sync_voice
+from wechat_accounts import account_directory, discover
 
 
 def emit(event, **fields):
@@ -55,7 +56,8 @@ def start_http(service):
             if method == 'GET' and path == '/healthz':
                 self.respond(200, {'ok': True, 'up': True, 'service': 'whale-girl'})
                 return
-            if not matches_token(self.headers, service.token):
+            token = service.token if path == '/api/webrige/tool' else service.bridge_binding[1]
+            if not token or not matches_token(self.headers, token):
                 self.respond(403, {'ok': False})
                 return
             data = {}
@@ -70,6 +72,9 @@ def start_http(service):
                 except (ValueError, OSError):
                     self.respond(400, {'ok': False})
                     return
+            if path != '/api/webrige/tool' and token != service.bridge_binding[1]:
+                self.respond(403, {'ok': False})
+                return
             self.respond(*service.route(method, path, data))
 
     http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -92,7 +97,7 @@ def start_transport(service, root, settings, port, stop_file):
     data = root / 'transport' / 'data'
     data.mkdir(parents=True, exist_ok=True)
     config = data / 'config.json'
-    config.write_text(json.dumps(config_for_bridge(settings, service.token), ensure_ascii=False), encoding='utf-8')
+    config.write_text(json.dumps(config_for_bridge(settings, service.bridge_binding[1]), ensure_ascii=False), encoding='utf-8')
     sync_voice(root, settings)
     env = {name: value for name, value in os.environ.items() if not name.upper().startswith(('WHALE_', 'DEEPSEEK_'))}
     env.update(WHALE_BOT_URL=f'http://127.0.0.1:{port}/webhook/wechat', WHALE_CONTROL_STDIN='1',
@@ -118,11 +123,18 @@ class BridgeSupervisor:
     def _launch(self):
         if self.current:
             return
+        settings = settings_at(self.service.settings_path)
+        selected = account_directory(settings)
+        if not selected:
+            self.status('stopped', '请先在「微信桥接」选择要使用的微信账号。')
+            return
         stop_file = self.root / ('bridge-stop-' + secrets.token_hex(10))
+        self.service.bind_bridge(selected, secrets.token_hex(32))
         self.status('starting', '正在启动微信桥接，请保持微信客户端已登录。')
         try:
-            child = start_transport(self.service, self.root, settings_at(self.service.settings_path), self.port, stop_file)
+            child = start_transport(self.service, self.root, settings, self.port, stop_file)
         except OSError:
+            self.service.bind_bridge()
             self.status('stopped', '启动微信桥接失败。')
             return
         self.current = child, stop_file
@@ -137,14 +149,15 @@ class BridgeSupervisor:
         with self.lock:
             if self.current == (child, stop_file):
                 self.current = None
+                self.service.bind_bridge()
                 child.stdin.close()
                 stop_file.unlink(missing_ok=True)
                 if not self.service.stop.is_set():
                     self.status('stopped', '微信桥接已退出，请检查微信登录状态及诊断。')
 
     def _stop(self):
+        self.service.bind_bridge()
         if self.current:
-            self.service.ready = False
             child, stop_file = self.current
             self.current = None
             stop_file.touch()
@@ -212,6 +225,18 @@ def main():
     worker = threading.Thread(target=service.work, daemon=True)
     worker.start()
     bridge = BridgeSupervisor(service, root, server.server_port)
+    discovery_lock = threading.Lock()
+
+    def discover_accounts():
+        if not discovery_lock.acquire(blocking=False):
+            return
+        try:
+            rows = discover(settings_at(settings_path), root)
+            emit('wechat_accounts', items=rows)
+        except (ImportError, OSError, ValueError):
+            emit('wechat_accounts', items=[], error='未能读取微信账号目录。')
+        finally:
+            discovery_lock.release()
 
     def commands():
         try:
@@ -227,6 +252,8 @@ def main():
                     break
                 if kind == 'catalog':
                     catalog()
+                elif kind == 'wechat_accounts':
+                    threading.Thread(target=discover_accounts, daemon=True).start()
                 elif kind == 'media_changed':
                     sync_voice(root, settings_at(settings_path))
                 elif kind == 'diagnostic_check':
@@ -238,7 +265,20 @@ def main():
                     engine = ENGINES.get(current.get('engine', 'deepseek'), '未识别')
                     report('log', stage='diagnostics', status='checked',
                            message=' · '.join((f'Python {platform.python_version()}', f'WeChat Auto {bridge_version}',
-                                                engine, '微信桥接运行中' if service.ready else '微信桥接未运行')))
+                                                    engine, '微信桥接运行中' if service.ready else '微信桥接未运行',
+                                                    'UIA 可用' if service.bridge_health.get('uiaReady') and service.bridge_health.get('windowVerified')
+                                                    else 'UIA 未确认')))
+                elif kind == 'uia_check':
+                    health = service.bridge_health
+                    if not service.ready:
+                        message = '请先选定一个已登录的账号并启动微信桥接。'
+                    elif not health.get('windowVerified'):
+                        message = '还未确认所选账号对应的窗口。请打开该账号的微信主窗口。'
+                    elif not health.get('uiaReady'):
+                        message = '已核验账号窗口，但 UIA 控件树尚未就绪。'
+                    else:
+                        message = '已核验所选账号的微信窗口，UIA 控件树可用。'
+                    emit('uia_check', message=message)
                 elif kind == 'asr_test':
                     def check_audio(filename):
                         try:

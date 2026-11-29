@@ -55,14 +55,15 @@ class Verification(unittest.TestCase):
         self.harness = FakeHarness()
         self.service = ConversationService('integration-test', self.settings, self.store, lambda event, **items: self.events.append((event, items)))
         self.service.harness = self.harness
-        self.settings.write_text(json.dumps({'persona': {'name': '山桃', 'style': '短句，不用敬语'},
+        self.settings.write_text(json.dumps({'wechatAccount': self.account, 'persona': {'name': '山桃', 'style': '短句，不用敬语'},
                                              'routes': [{'id': 'private-1', 'name': '好友', 'account': self.account},
                                                         {'id': 'group@chatroom', 'mode': 'at', 'account': self.account}],
                                              'memory': {'private-1': '她喜欢画画'}}, ensure_ascii=False), encoding='utf-8')
         self.http, self.http_thread = start_http(self.service)
         self.worker = threading.Thread(target=self.service.work)
         self.worker.start()
-        self.request('/api/bridge/heartbeat', {'account_wxid': self.account, 'listener': True})
+        self.service.bind_bridge(self.account, 'integration-test')
+        self.request('/api/bridge/heartbeat', {'account': self.account, 'account_wxid': self.account, 'listener': True})
 
     def tearDown(self):
         self.service.stop.set()
@@ -119,6 +120,49 @@ class Verification(unittest.TestCase):
         self.request('/api/reminders/ack', {'id': followup['id'], 'uncertain': True})
         self.assertEqual(len(self.store.history(self.account, 'private-1')), 2)
         self.assertEqual(self.request('/api/reminders/due')['items'], [])
+
+    def test_account_switch_fences_old_transport_and_keeps_same_chat_separate(self):
+        second = 'wxid_second'
+        second_dir = second + '_c123'
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        options['routes'].append({'id': 'private-1', 'account': second, 'name': '小号私聊'})
+        options['wechatAccount'] = second_dir
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        self.assertFalse(self.request('/api/wechat/send-permission', {'chatId': 'private-1'})['allowed'])
+        self.store.send_action(101, self.account, 'private-1', '旧账号待发', 'reply')
+        self.store.send_action(102, second, 'private-1', '新账号待发', 'reply')
+        self.service.bind_bridge(second_dir, 'second-transport')
+        with self.assertRaises(HTTPError) as invalid:
+            self.request('/api/reminders/due')
+        self.assertEqual(invalid.exception.code, 403)
+        with self.assertRaises(HTTPError) as mismatch:
+            self.request('/api/bridge/heartbeat', {'account': self.account, 'account_wxid': self.account,
+                                                 'listener': True}, token='second-transport')
+        self.assertEqual(mismatch.exception.code, 409)
+        self.request('/api/wechat/contacts/sync', {'account': self.account, 'account_dir': self.account,
+                                                  'items': [{'wxid': 'old-only'}]}, token='second-transport')
+        self.request('/api/wechat/contacts/sync', {'account': second, 'account_dir': second_dir,
+                                                  'items': [{'wxid': 'new-only'}]}, token='second-transport')
+        contacts = [item for event, item in self.events if event == 'contacts']
+        self.assertEqual(contacts, [{'account': second, 'accountDir': second_dir, 'items': [{'wxid': 'new-only'}]}])
+        heartbeat = {'account': second_dir, 'account_wxid': second, 'listener': True,
+                     'account_ok': True, 'uia': True}
+        self.request('/api/bridge/heartbeat', heartbeat, token='second-transport')
+        item = self.request('/api/reminders/due', token='second-transport')['items'][0]
+        self.assertEqual(item['text'], '新账号待发')
+        self.request('/api/reminders/ack', {'id': item['id'], 'ok': True}, token='second-transport')
+        self.assertEqual(self.request('/api/reminders/due', token='second-transport')['items'], [])
+
+    def test_account_discovery_includes_logged_in_profiles_in_different_roots(self):
+        from wechat_accounts import discover
+
+        first = self.directory / 'root1' / 'wxid_primary_a123'
+        second = self.directory / 'root2' / 'wxid_secondary_b123'
+        for profile in (first, second):
+            (profile / 'db_storage').mkdir(parents=True)
+        result = discover({'wechatDirectory': str(first.parent)}, self.directory, live={first, second})
+        self.assertEqual({(row['id'], row['directory'], row['live']) for row in result},
+                         {('wxid_primary', str(first.parent), True), ('wxid_secondary', str(second.parent), True)})
 
     def test_group_routing_and_preview_stay_separate(self):
         self.incoming(chat_id='group@chatroom', text='@山桃\u2005你好', at_me=True)

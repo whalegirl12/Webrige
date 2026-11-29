@@ -19,7 +19,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Webrige")]
 [assembly: System.Reflection.AssemblyProduct("Webrige")]
-[assembly: System.Reflection.AssemblyVersion("0.4.4.0")]
+[assembly: System.Reflection.AssemblyVersion("0.4.5.0")]
 
 internal static class Program
 {
@@ -52,7 +52,29 @@ internal sealed partial class WorkspaceWindow : Window
 {
     private const string PreviewId = "@webrige-preview";
     private readonly string root = AppDomain.CurrentDomain.BaseDirectory;
-    private readonly string state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Webrige");
+    private readonly string state = ResolveState();
+
+    private static string ResolveState()
+    {
+        string fromEnvironment = Environment.GetEnvironmentVariable("WEBRIGE_STATE");
+        if (!string.IsNullOrEmpty(fromEnvironment))
+        {
+            string full = Path.GetFullPath(fromEnvironment);
+            if (IsAscii(full)) return full;
+        }
+        string install = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+        string preferred = Path.Combine(install, "state");
+        if (IsAscii(preferred)) return preferred;
+        string fallback = Path.Combine(Path.GetPathRoot(install), "WebrigeData");
+        if (IsAscii(fallback)) return fallback;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Webrige");
+    }
+
+    private static bool IsAscii(string value)
+    {
+        foreach (char ch in value) if (ch > 127) return false;
+        return true;
+    }
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 4000000 };
     private readonly Dictionary<string, object> settings = new Dictionary<string, object>();
     private readonly Dictionary<string, List<Dictionary<string, object>>> histories = new Dictionary<string, List<Dictionary<string, object>>>();
@@ -72,12 +94,16 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly TextBlock topState = new TextBlock();
     private string currentPage = "home";
     private string harnessPath = "";
-    private string account = "";
+    private readonly List<Dictionary<string, object>> wechatAccounts = new List<Dictionary<string, object>>();
+    private string SelectedAccount { get { return Text(settings, "wechatAccount"); } }
+    private string SelectedAccountId { get { return System.Text.RegularExpressions.Regex.Replace(SelectedAccount, @"_\w{4}$", ""); } }
+    private bool accountScanRequested, accountCatalogLoaded, windowVerified, uiaReady;
+    private string liveAccountName = "";
     private string bridgeStatus = "已停止";
     private string bridgeState = "stopped";
     private string engineStatus = "待启动";
     private string historyChat = "";
-    private TextBlock bridgeValue, engineValue;
+    private TextBlock bridgeValue, engineValue, accountStatus, uiaStatus;
     private TextBox diagnosticBox;
     private ScrollViewer conversationScroll;
     private StackPanel conversationPanel;
@@ -133,6 +159,22 @@ internal sealed partial class WorkspaceWindow : Window
     {
         foreach (string page in pages.Keys) Navigate(page);
         PersonaPage(true);
+        settings["wechatAccount"] = "wxid_first_abcd";
+        settings["routes"] = new[] { Record("id", "shared", "account", "wxid_first", "name", "当前账号"),
+                                      Record("id", "shared", "account", "wxid_second", "name", "另一个账号") };
+        Navigate("wechat");
+        ReadEvent(json.Serialize(Record("event", "contacts", "accountDir", "wxid_second_ef01", "account", "wxid_second",
+                                        "items", new[] { Record("wxid", "wrong", "name", "其他账号联系人") })));
+        if (contactPicker.Items.Count != 0 || AccountRoutes().Count != 1 ||
+            Text(AccountRoutes()[0], "name") != "当前账号")
+            throw new InvalidDataException("微信桥接混入了其他账号的会话。");
+        ReadEvent(json.Serialize(Record("event", "contacts", "accountDir", "wxid_first_abcd", "account", "wxid_first",
+                                        "items", new[] { Record("wxid", "right", "name", "当前账号联系人") })));
+        if (contactPicker.Items.Count != 1)
+            throw new InvalidDataException("微信桥接未显示所选账号的联系人。");
+        settings.Remove("wechatAccount");
+        settings.Remove("routes");
+        contacts.Clear();
         string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
         Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
         var visual = (UIElement)Content;
@@ -221,6 +263,12 @@ internal sealed partial class WorkspaceWindow : Window
         return Items(Value(settings, "routes"));
     }
 
+    private List<Dictionary<string, object>> AccountRoutes()
+    {
+        string current = SelectedAccountId;
+        return Routes().Where(row => current.Length > 0 && Text(row, "account") == current).ToList();
+    }
+
     private void LoadSettings()
     {
         try
@@ -303,7 +351,7 @@ internal sealed partial class WorkspaceWindow : Window
         brand.Margin = new Thickness(5, 0, 0, 34);
         DockPanel.SetDock(brand, Dock.Top);
         sidebar.Children.Add(brand);
-        var version = Label("Webrige  0.4.4", 11, false, "#A7C6BF");
+        var version = Label("Webrige  0.4.5", 11, false, "#A7C6BF");
         version.Margin = new Thickness(10, 0, 0, 0);
         DockPanel.SetDock(version, Dock.Bottom);
         sidebar.Children.Add(version);
@@ -359,6 +407,7 @@ internal sealed partial class WorkspaceWindow : Window
         bridgeValue = engineValue = null;
         diagnosticBox = null;
         bridgeStart = bridgeStop = bridgeRestart = null;
+        accountStatus = uiaStatus = null;
         modelPicker = reasoningPicker = null;
         voiceDevicePicker = null;
         UIElement body;
@@ -389,6 +438,16 @@ internal sealed partial class WorkspaceWindow : Window
         if (bridgeValue != null) bridgeValue.Text = bridgeStatus;
         if (engineValue != null) engineValue.Text = engineStatus;
         if (bridgeStart != null) bridgeStart.IsEnabled = bridgeState == "stopped";
+        if (accountStatus != null)
+        {
+            var row = wechatAccounts.FirstOrDefault(item => Text(item, "account") == SelectedAccount);
+            string display = liveAccountName.Length > 0 ? liveAccountName : Text(row, "name");
+            accountStatus.Text = SelectedAccount.Length == 0 ? "请选择用来收发消息的微信账号" :
+                "当前选择 · " + (display.Length > 0 ? display + " · " + SelectedAccountId : SelectedAccountId);
+        }
+        if (uiaStatus != null)
+            uiaStatus.Text = windowVerified ? (uiaReady ? "已核验账号窗口 · UIA 可用" : "已核验账号窗口 · UIA 尚未就绪") :
+                (bridgeState == "stopped" ? "启动桥接后核验账号窗口" : "正在核验所选账号的窗口");
         if (bridgeStop != null) bridgeStop.IsEnabled = bridgeState == "starting" || bridgeState == "running";
         if (bridgeRestart != null) bridgeRestart.IsEnabled = bridgeState == "running";
     }
@@ -636,6 +695,7 @@ internal sealed partial class WorkspaceWindow : Window
         var previous = contactPicker.SelectedItem as ComboBoxItem;
         string selected = previous == null ? null : previous.Tag as string;
         contactPicker.Items.Clear();
+        if (SelectedAccountId.Length == 0) { contactPicker.IsEnabled = false; return; }
         foreach (var entry in contacts.Where(row => ContactName(row).IndexOf(term, StringComparison.CurrentCultureIgnoreCase) >= 0).Take(250))
         {
             string id = Text(entry, "wxid");
@@ -643,21 +703,33 @@ internal sealed partial class WorkspaceWindow : Window
             contactPicker.Items.Add(item);
             if (selected == id) contactPicker.SelectedItem = item;
         }
-        if (contactPicker.SelectedIndex < 0 && contactPicker.Items.Count > 0) contactPicker.SelectedIndex = 0;
+        contactPicker.IsEnabled = contactPicker.Items.Count > 0;
+    }
+
+    private Dictionary<string, object> ApprovalContacts()
+    {
+        return Value(settings, "approvalContacts") as Dictionary<string, object> ?? new Dictionary<string, object>();
+    }
+
+    private Dictionary<string, object> CurrentApprover()
+    {
+        var scoped = Value(ApprovalContacts(), SelectedAccountId) as Dictionary<string, object>;
+        var saved = scoped ?? Value(settings, "approvalContact") as Dictionary<string, object>;
+        return Text(saved, "account") == SelectedAccountId ? saved : null;
     }
 
     private void FilterApprovers()
     {
         if (approvalPicker == null || approvalSearch == null) return;
         var selected = approvalPicker.SelectedItem as ComboBoxItem;
-        var saved = Value(settings, "approvalContact") as Dictionary<string, object>;
+        var saved = CurrentApprover();
         string identifier = selected == null ? Text(saved, "id") : selected.Tag as string;
         string query = approvalSearch.Text.Trim();
         approvalPicker.Items.Clear();
         foreach (var contact in contacts.Where(row =>
         {
             string id = Text(row, "wxid");
-            return account.Length > 0 && id.Length > 0 && id != account && id != "filehelper" &&
+            return SelectedAccountId.Length > 0 && id.Length > 0 && id != SelectedAccountId && id != "filehelper" &&
                 !id.EndsWith("@chatroom") && !Object.Equals(Value(row, "isGroup"), true) &&
                 ContactName(row).IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0;
         }).Take(250))
@@ -667,11 +739,12 @@ internal sealed partial class WorkspaceWindow : Window
             approvalPicker.Items.Add(item);
             if (identifier == id) approvalPicker.SelectedItem = item;
         }
+        approvalPicker.IsEnabled = approvalPicker.Items.Count > 0;
     }
 
     private UIElement ApprovalCard()
     {
-        var saved = Value(settings, "approvalContact") as Dictionary<string, object>;
+        var saved = CurrentApprover();
         string label = Text(saved, "name", "尚未设置");
         var card = Column(Label("越权操作的微信确认", 16, true), Gap(5),
             Label("选你的个人微信号。需要额外权限时，Webrige 会私聊这个账号，回复「是」就能允许这一次。", 12, false, "#52686B"),
@@ -684,25 +757,86 @@ internal sealed partial class WorkspaceWindow : Window
         card.Children.Add(Row(Action("保存接收人", delegate
         {
             var item = approvalPicker.SelectedItem as ComboBoxItem;
-            if (item == null || account.Length == 0) { Log("请连接微信后选择一个私聊联系人。"); return; }
-            settings["approvalContact"] = Record("id", item.Tag, "name", item.Content, "account", account);
+            if (item == null || SelectedAccountId.Length == 0) { Log("请在已选账号下选择一个私聊联系人。"); return; }
+            var approvals = ApprovalContacts();
+            approvals[SelectedAccountId] = Record("id", item.Tag, "name", item.Content, "account", SelectedAccountId);
+            settings["approvalContacts"] = approvals;
             if (Save()) Navigate("wechat");
         }, "AccentAction"), Action("清除接收人", delegate
         {
-            settings.Remove("approvalContact");
+            var approvals = ApprovalContacts();
+            approvals.Remove(SelectedAccountId);
+            settings["approvalContacts"] = approvals;
+            var legacy = Value(settings, "approvalContact") as Dictionary<string, object>;
+            if (Text(legacy, "account") == SelectedAccountId) settings.Remove("approvalContact");
             if (Save()) Navigate("wechat");
         })));
         FilterApprovers();
         return Card(card);
     }
 
+    private void ScanWechatAccounts()
+    {
+        if (accountScanRequested) return;
+        if (Send(Record("type", "wechat_accounts"), false)) accountScanRequested = true;
+    }
+
+    private void SelectWechatAccount(Dictionary<string, object> item)
+    {
+        string directory = Text(item, "account");
+        if (directory.Length == 0 || directory == SelectedAccount) return;
+        string previousAccount = SelectedAccount, previousDirectory = Text(settings, "wechatDirectory");
+        settings["wechatAccount"] = directory;
+        settings["wechatDirectory"] = Text(item, "directory");
+        if (!Save())
+        {
+            settings["wechatAccount"] = previousAccount;
+            settings["wechatDirectory"] = previousDirectory;
+            return;
+        }
+        bool launched = bridgeState != "stopped";
+        contacts.Clear();
+        histories.Clear();
+        historyChat = PreviewId;
+        liveAccountName = "";
+        windowVerified = uiaReady = false;
+        Navigate("wechat");
+        if (launched) BridgeCommand("restart_bridge"); else Attach();
+    }
+
+    private UIElement AccountCard()
+    {
+        accountStatus = Label("", 13, true);
+        uiaStatus = Label("", 12, false, "#52686B");
+        var card = Column(Label("登录账号", 16, true), Gap(6), accountStatus, Gap(4), uiaStatus, Gap(10));
+        var choices = new WrapPanel();
+        foreach (var row in wechatAccounts)
+        {
+            string id = Text(row, "id");
+            string name = Text(row, "name");
+            bool selected = Text(row, "account") == SelectedAccount;
+            var tile = Action(name.Length == 0 ? id : name + " · " + id, delegate { SelectWechatAccount(row); },
+                              selected ? "AccentAction" : "Action");
+            tile.Margin = new Thickness(0, 0, 8, 8);
+            tile.ToolTip = Object.Equals(Value(row, "live"), true) ? "已检测到这个账号正在登录" : "本机有这个账号的数据";
+            choices.Children.Add(tile);
+        }
+        if (wechatAccounts.Count == 0)
+            card.Children.Add(Label("请登录桌面微信，再刷新账号。", 12, false, "#52686B"));
+        card.Children.Add(choices);
+        card.Children.Add(Row(Action("刷新账号", ScanWechatAccounts), Action("UIA 自检", delegate { Send(Record("type", "uia_check")); })));
+        return Card(card);
+    }
+
     private UIElement WeChatPage()
     {
         var page = Page("微信桥接", "管理桌面微信的收发、接入会话与微信授权。");
+        if (!accountCatalogLoaded) ScanWechatAccounts();
         bridgeValue = Label(bridgeStatus, 18, true);
         bridgeStart = Action("启动桥接", Attach, "AccentAction");
         bridgeStop = Action("停止桥接", delegate { BridgeCommand("detach"); });
         bridgeRestart = Action("重启桥接", delegate { BridgeCommand("restart_bridge"); });
+        page.Children.Add(AccountCard());
         page.Children.Add(Card(Column(Label("桥接状态", 12, true, "#52686B"), Gap(4), bridgeValue, Gap(10), Row(bridgeStart, bridgeStop, bridgeRestart))));
         var controls = Column(Label("接入一个聊天", 16, true), Gap(10));
         contactSearch = Editor("", false);
@@ -715,7 +849,8 @@ internal sealed partial class WorkspaceWindow : Window
         var action = Action("接入聊天", delegate
         {
             var item = contactPicker.SelectedItem as ComboBoxItem;
-            if (item == null) { Log("微信连接后会加载联系人和群聊。"); return; }
+            string account = SelectedAccountId;
+            if (item == null || account.Length == 0) { Log("请先选登录账号，再选择该账号的会话。"); return; }
             string id = item.Tag as string;
             var contact = contacts.FirstOrDefault(row => Text(row, "wxid") == id);
             var rows = Routes();
@@ -743,7 +878,7 @@ internal sealed partial class WorkspaceWindow : Window
             Label("本人账号使用右侧设置的微信授权接收人。发布结果会在微信和诊断页显示。", 12, false, "#52686B"))));
         FilterContacts();
         var entries = Column(Label("已接入", 16, true), Gap(10));
-        var configured = Routes();
+        var configured = AccountRoutes();
         if (configured.Count == 0) entries.Children.Add(Label("还没有接入的聊天。", 13, false, "#52686B"));
         foreach (var route in configured)
         {
@@ -753,7 +888,15 @@ internal sealed partial class WorkspaceWindow : Window
             bool enabled = !Object.Equals(Value(captured, "enabled"), false);
             var mode = Text(captured, "mode") == "at" ? "群聊 · @ 回复" : id.EndsWith("@chatroom") ? "群聊 · 自动回复" : "私聊 · 自动回复";
             var details = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
-            var buttons = Row(Action(enabled ? "暂停" : "恢复", delegate { captured["enabled"] = !enabled; settings["routes"] = configured; if (Save()) Navigate("wechat"); }),
+            var buttons = Row(Action(enabled ? "暂停" : "恢复", delegate
+            {
+                var all = Routes();
+                var routeToUpdate = all.FirstOrDefault(row => Text(row, "id") == id && Text(row, "account") == SelectedAccountId);
+                if (routeToUpdate == null) return;
+                routeToUpdate["enabled"] = !enabled;
+                settings["routes"] = all;
+                if (Save()) Navigate("wechat");
+            }),
                               Action("记录", delegate { historyChat = id; Navigate("history"); }));
             DockPanel.SetDock(buttons, Dock.Right);
             details.Children.Add(buttons);
@@ -808,24 +951,36 @@ internal sealed partial class WorkspaceWindow : Window
         var page = Page("聊天记录", "查看绑定后的对话，为不同会话记住不同的信息。");
         var choices = new ComboBox();
         choices.Items.Add(new ComboBoxItem { Content = "本机试聊", Tag = PreviewId });
-        foreach (var route in Routes()) choices.Items.Add(new ComboBoxItem { Content = Text(route, "name", "微信会话"), Tag = Text(route, "id") });
+        foreach (var route in AccountRoutes()) choices.Items.Add(new ComboBoxItem { Content = Text(route, "name", "微信会话"), Tag = Text(route, "id") });
         choices.SelectedItem = choices.Items.Cast<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == historyChat) ?? choices.Items[0];
         historyChat = (string)((ComboBoxItem)choices.SelectedItem).Tag;
         var panel = Column(choices, Gap(14), ConversationArea(288));
         page.Children.Add(Card(panel));
-        var memory = Value(settings, "memory") as Dictionary<string, object> ?? new Dictionary<string, object>();
-        var notes = Editor(Text(memory, historyChat), true, 82);
+        var memories = Value(settings, "accountMemory") as Dictionary<string, object> ?? new Dictionary<string, object>();
+        var legacy = Value(settings, "memory") as Dictionary<string, object>;
+        Func<string, string> readNote = delegate(string chat)
+        {
+            string owner = chat == PreviewId ? "local" : SelectedAccountId;
+            var memory = Value(memories, owner) as Dictionary<string, object>;
+            var accounts = Routes().Where(row => Text(row, "id") == chat).Select(row => Text(row, "account")).Distinct();
+            return Text(memory, chat, chat == PreviewId || accounts.SequenceEqual(new[] { owner }) ? Text(legacy, chat) : "");
+        };
+        var notes = Editor(readNote(historyChat), true, 82);
         choices.SelectionChanged += delegate
         {
             historyChat = ((ComboBoxItem)choices.SelectedItem).Tag as string;
-            notes.Text = Text(memory, historyChat);
+            notes.Text = readNote(historyChat);
             RenderHistory(historyChat);
             Send(Record("type", "history", "chat", historyChat), false);
         };
         var marker = Label("", 12, false, "#0F665C");
         page.Children.Add(Card(Column(Label("这个会话要记住的事", 16, true), Gap(8), notes, Gap(10), Row(Action("保存记忆", delegate
         {
-            memory[historyChat] = notes.Text.Trim(); settings["memory"] = memory;
+            string owner = historyChat == PreviewId ? "local" : SelectedAccountId;
+            var memory = Value(memories, owner) as Dictionary<string, object> ?? new Dictionary<string, object>();
+            memory[historyChat] = notes.Text.Trim();
+            memories[owner] = memory;
+            settings["accountMemory"] = memories;
             if (Save()) marker.Text = "已更新该会话的长期记忆。";
         }, "AccentAction"), Action("清空此处聊天记录", delegate
         {
@@ -919,6 +1074,12 @@ internal sealed partial class WorkspaceWindow : Window
     private void Attach()
     {
         if (bridgeState != "stopped") return;
+        if (SelectedAccount.Length == 0)
+        {
+            Navigate("wechat");
+            Log("请先选择用于收发消息的微信账号。");
+            return;
+        }
         if (!Save()) return;
         if (service == null) { attachPending = true; StartService(); }
         if (service == null || !Send(Record("type", "attach"))) return;
@@ -1000,6 +1161,7 @@ internal sealed partial class WorkspaceWindow : Window
                     engineStatus = harnessPath.Length > 0 ? "已检测到 Harness" : "尚未检测到";
                     projects.Clear(); projects.AddRange(Items(Value(item, "workspaces")));
                     if (currentPage == "engine") Navigate("engine");
+                    if (currentPage == "wechat" && !accountCatalogLoaded) ScanWechatAccounts();
                     if (attachPending) Attach();
                     Status();
                     Send(Record("type", "history", "chat", PreviewId), false);
@@ -1007,12 +1169,18 @@ internal sealed partial class WorkspaceWindow : Window
                 case "engine":
                     engineStatus = "已连接"; Status(); Log(Text(item, "message")); break;
                 case "bridge":
+                    string directory = Text(item, "accountDir");
+                    if (directory.Length > 0 && directory != SelectedAccount) break;
+                    liveAccountName = Text(item, "accountName");
+                    windowVerified = Object.Equals(Value(item, "windowVerified"), true);
+                    uiaReady = Object.Equals(Value(item, "uiaReady"), true);
                     SetBridgeState(Text(item, "state", Object.Equals(Value(item, "ready"), true) ? "running" : "stopped"));
                     Status(); Log(Text(item, "message"));
                     if (currentPage == "history") Send(Record("type", "history", "chat", historyChat), false);
                     break;
                 case "model_catalog": ApplyModelCatalog(item); break;
                 case "voice_catalog": ApplyVoiceCatalog(item); break;
+                case "uia_check": MessageBox.Show(this, Text(item, "message"), "UIA 自检"); break;
                 case "asr_test": MessageBox.Show(this, Text(item, "message"), "语音识别测试"); break;
                 case "voice_preview":
                     string sample = Text(item, "path");
@@ -1022,14 +1190,24 @@ internal sealed partial class WorkspaceWindow : Window
                     try { voiceSample.Load(); File.Delete(sample); voiceSample.Play(); }
                     catch (Exception) { MessageBox.Show(this, "无法播放试听音频。", "音色试听"); }
                     break;
+                case "wechat_accounts":
+                    accountScanRequested = false;
+                    accountCatalogLoaded = true;
+                    wechatAccounts.Clear();
+                    wechatAccounts.AddRange(Items(Value(item, "items")));
+                    if (currentPage == "wechat") Navigate("wechat");
+                    if (Text(item, "error").Length > 0) Log(Text(item, "error"));
+                    break;
                 case "contacts":
-                    account = Text(item, "account");
+                    if (SelectedAccount.Length == 0 || Text(item, "accountDir") != SelectedAccount ||
+                        Text(item, "account") != SelectedAccountId) break;
                     contacts.Clear(); contacts.AddRange(Items(Value(item, "items")));
                     FilterContacts();
                     FilterApprovers();
                     break;
                 case "history":
                     string chat = Text(item, "chat");
+                    if (Text(item, "account") != (chat == PreviewId ? "local" : SelectedAccountId)) break;
                     histories[chat] = Items(Value(item, "items"));
                     if ((currentPage == "home" && chat == PreviewId) || (currentPage == "history" && chat == historyChat)) RenderHistory(chat);
                     break;

@@ -32,7 +32,7 @@ TOOLS = [
 
 def handle(method, params):
     if method == 'initialize':
-        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.4'},
+        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.5'},
                 'capabilities': {'tools': {}}}
     if method == 'ping':
         return {}

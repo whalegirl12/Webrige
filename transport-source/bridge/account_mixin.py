@@ -343,6 +343,8 @@ class AccountMixin:
             unknown.append(h)
         if matched:
             return probe, [], matched
+        if getattr(G, 'WEBRIGE_REQUIRE_WINDOW_OWNERSHIP', False):
+            return probe, [], []
         for h in unknown:
             # 文件句柄证据缺失时，先物化这个候选的控件树，再核对会话。
             # 等账号先确认才物化会让两条识别路径互相等待；已知错号已在上面排除。
