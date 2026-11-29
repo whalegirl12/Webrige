@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from acp_client import workspaces
+from acp_client import TurnInterrupted, workspaces
 from conversation import ConversationService, Store, PREVIEW
 from webrige import config_for_bridge, start_http
 from media_features import choose_sticker, choose_voice, sync_voice
@@ -31,7 +31,7 @@ class FakeHarness:
     def workspace(self, settings):
         return settings['workspace']
 
-    def execute(self, settings, system, previous, remember, text, context, attachments=()):
+    def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
         signature = system
         last = previous(signature)
         identifier = last or 'session' + str(len(self.turns))
@@ -39,6 +39,8 @@ class FakeHarness:
             remember(signature, identifier)
         self.turns.append((text, system, identifier, context(new=not last)))
         self.attachments.extend(attachments)
+        if getattr(self, 'before_answer', None):
+            self.before_answer(text, control)
         if self.action is not None:
             return self.action(attachments)
         return '收到：' + text
@@ -237,6 +239,54 @@ class Verification(unittest.TestCase):
         self.assertEqual(wechat_bubbles(text), ['主频是 3.20 GHz。', '链接 https://example.test/a?x=1&y=2', '好了！'])
         code = '运行命令：\n```powershell\nWrite-Output "OK!"\n```\n然后查看结果。'
         self.assertEqual(wechat_bubbles(code), [code])
+
+    def test_followup_interrupts_unfinished_reply_and_resubmits_both_messages(self):
+        started = threading.Event()
+        canceled = threading.Event()
+
+        def wait_for_followup(text, control):
+            if text == '第一条':
+                started.set()
+                if control.cancelled.wait(4):
+                    canceled.set()
+                    raise TurnInterrupted()
+                raise ValueError('The follow-up did not cancel this turn.')
+
+        self.harness.before_answer = wait_for_followup
+        self.harness.action = lambda _: '合起来回复。'
+        self.incoming(text='第一条')
+        self.assertTrue(started.wait(4))
+        self.incoming(text='再补充第二条', msg_id='message-2')
+        self.assertTrue(canceled.wait(2))
+        self.incoming(text='再补充第二条', msg_id='message-2')
+        sent = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(sent['text'], '合起来回复。')
+        self.request('/api/reminders/ack', {'id': sent['id'], 'ok': True})
+        self.assertEqual([item[0] for item in self.harness.turns], ['第一条', '第一条\n再补充第二条'])
+        self.assertNotEqual(self.harness.turns[0][2], self.harness.turns[1][2])
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+
+    def test_consecutive_messages_merge_and_group_senders_stay_separate(self):
+        group = 'group@chatroom'
+        self.incoming(chat_id=group, sender_id='speaker-1', text='一', at_me=True)
+        self.incoming(chat_id=group, sender_id='speaker-1', text='二', at_me=False, msg_id='message-2')
+        self.incoming(chat_id=group, sender_id='speaker-2', text='忽略', at_me=False, msg_id='message-ignored')
+        self.incoming(chat_id=group, sender_id='speaker-2', text='三', at_me=True, msg_id='message-3')
+        self.until(lambda: len(self.harness.turns) == 2)
+        self.assertEqual([item[0] for item in self.harness.turns], ['一\n二', '三'])
+
+    def test_pat_event_queues_one_private_pat_when_enabled(self):
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        options['patEnabled'] = True
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        self.harness.action = lambda _: '怎么啦？'
+        self.incoming(text='对方在微信里拍了拍你。', message_kind='pat')
+        pat = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual((pat['wxid'], pat['delivery']), ('private-1', 'pat'))
+        self.assertTrue(self.request('/api/reminders/permission', {'id': pat['id']})['ok'])
+        self.request('/api/reminders/ack', {'id': pat['id'], 'ok': True})
+        reply = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(reply['delivery'], 'reply')
 
     def test_text_receipt_needs_one_matching_new_outgoing_message(self):
         import importlib.util
@@ -470,10 +520,59 @@ class Verification(unittest.TestCase):
     def test_reserved_engines_return_empty_catalog(self):
         from engines import EngineRouter
         router = EngineRouter(self.directory, self.service.stop, self.service.emit, self.service.permission, {})
-        for key, label in [('codex', 'Codex'), ('doubao', '豆包'), ('workbody', 'WorkBody')]:
+        for key, label in [('doubao', '豆包'), ('workbody', 'WorkBody')]:
             catalog = router.catalog({'engine': key}, 'test')
             self.assertEqual(catalog['models'], [])
             self.assertIn(label, catalog['message'])
+
+    def test_codex_routes_the_final_answer_tools_and_interrupt(self):
+        from unittest.mock import patch
+        from codex_client import Codex
+        from conversation import TurnControl
+
+        class Protocol:
+            def __init__(self, frames):
+                self.frames = iter(frames)
+                self.requests, self.writes = [], []
+
+            def request(self, method, params):
+                self.requests.append((method, params))
+                return len(self.requests)
+
+            def read(self, _):
+                return next(self.frames)
+
+            def response(self, frame):
+                return frame['result']
+
+            def write(self, **fields):
+                self.writes.append(fields)
+
+            def close(self):
+                pass
+
+        def update(method, **fields):
+            return {'method': method, 'params': dict(fields, threadId='thread', turnId='turn')}
+
+        start = {'id': 1, 'result': {'turn': {'id': 'turn'}}}
+        tool = update('item/tool/call', tool='computer_info', arguments={}) | {'id': 71}
+        frames = [start, tool, update('item/completed', item={'id': 'first', 'type': 'agentMessage',
+                   'phase': 'commentary', 'text': 'Checking.'}),
+                  update('item/completed', item={'id': 'final', 'type': 'agentMessage', 'text': 'OK'}),
+                  update('turn/completed', turn={'id': 'turn', 'status': 'completed'})]
+        engine = Codex(self.directory, threading.Event(), lambda *_a, **_k: None, lambda _: None, tools={'fixture': 'yes'})
+        client = engine.client = Protocol(frames)
+        control = TurnControl(1, threading.RLock())
+        with patch('codex_client.wechat_tool', return_value={'content': [{'text': 'fixture'}], 'isError': False}) as called:
+            self.assertEqual(engine.turn('thread', [], None, control), 'OK')
+        self.assertEqual(called.call_args.args[1]['name'], 'computer_info')
+        self.assertEqual(client.writes[0]['result']['contentItems'][0]['text'], 'fixture')
+
+        client = engine.client = Protocol([start])
+        control.cancelled.set()
+        with self.assertRaises(TurnInterrupted):
+            engine.turn('thread', [], None, control)
+        self.assertEqual(client.requests[-1], ('turn/interrupt', {'threadId': 'thread', 'turnId': 'turn'}))
 
     def test_attachment_follows_sender_and_is_delivered_once(self):
         from unittest.mock import patch

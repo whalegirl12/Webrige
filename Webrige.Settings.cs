@@ -12,13 +12,16 @@ using System.Windows.Media.Imaging;
 internal sealed partial class WorkspaceWindow
 {
     private Button bridgeStart, bridgeStop, bridgeRestart;
-    private ComboBox modelPicker, reasoningPicker, voiceDevicePicker, voiceModelPicker, voiceTonePicker;
+    private ComboBox enginePicker, modelPicker, reasoningPicker, voiceDevicePicker, voiceModelPicker, voiceTonePicker;
     private TextBlock modelStatus, voiceStatus;
     private List<Dictionary<string, object>> voiceDevices = new List<Dictionary<string, object>>();
     private List<Dictionary<string, object>> voiceProviders = new List<Dictionary<string, object>>();
     private Dictionary<string, object> modelCatalog;
     private int modelGeneration;
     private bool fillingModel;
+    private bool EditingCodex { get { return Selected(enginePicker) == "codex"; } }
+    private string ModelKey { get { return EditingCodex ? "codexModelChoice" : "modelChoice"; } }
+    private string ReasoningKey { get { return EditingCodex ? "codexReasoning" : "reasoning"; } }
 
     private void SetBridgeState(string value)
     {
@@ -60,16 +63,17 @@ internal sealed partial class WorkspaceWindow
         Field(panel, "推理程度", reasoningPicker);
         panel.Children.Add(Row(Action("刷新模型与推理", delegate { LoadModels(Selected(modelPicker)); }), modelStatus));
         panel.Children.Add(Gap(14));
-        FillModels(Text(settings, "modelChoice"), Text(settings, "reasoning"));
+        FillModels(Text(settings, ModelKey), Text(settings, ReasoningKey));
         modelPicker.SelectionChanged += delegate { if (!fillingModel) LoadModels(Selected(modelPicker)); };
-        if (modelCatalog == null) LoadModels(Text(settings, "modelChoice"));
+        if (modelCatalog == null) LoadModels(Text(settings, ModelKey));
     }
 
     private void LoadModels(string selected)
     {
         if (modelStatus == null) return;
-        modelStatus.Text = Send(Record("type", "model_catalog", "model", selected, "generation", ++modelGeneration), false)
-            ? "正在读取 Harness…" : "可在本地服务启动后刷新。";
+        modelStatus.Text = Send(Record("type", "model_catalog", "model", selected, "engine", Selected(enginePicker),
+                                        "generation", ++modelGeneration), false)
+            ? "正在读取模型列表…" : "可在本地服务启动后刷新。";
     }
 
     private static string EffortName(string id, string original)
@@ -96,7 +100,8 @@ internal sealed partial class WorkspaceWindow
             var efforts = Items(Value(modelCatalog, "reasoning"));
             string defaultName = Text(models.FirstOrDefault(item => Text(item, "id") == Text(modelCatalog, "currentModel")), "name");
             modelPicker.Items.Clear();
-            modelPicker.Items.Add(Choice("", selected.Length == 0 && defaultName.Length > 0 ? "Harness 默认 · " + defaultName : "跟随 Harness 默认"));
+            string source = EditingCodex ? "Codex" : "Harness";
+            modelPicker.Items.Add(Choice("", selected.Length == 0 && defaultName.Length > 0 ? source + " 默认 · " + defaultName : "跟随 " + source + " 默认"));
             foreach (var option in models) modelPicker.Items.Add(Choice(Text(option, "id"), Text(option, "name"), Text(option, "description")));
             if (selected.Length > 0 && !models.Any(option => Text(option, "id") == selected))
                 modelPicker.Items.Add(Choice(selected, "已保存的模型（等候刷新）"));
@@ -118,7 +123,7 @@ internal sealed partial class WorkspaceWindow
         if (!String.Equals(Convert.ToString(Value(data, "generation")), modelGeneration.ToString(), StringComparison.Ordinal)) return;
         if (Text(data, "error").Length > 0)
         {
-            if (currentPage == "engine") modelStatus.Text = Text(data, "error");
+            if (currentPage == "engine" && modelStatus != null) modelStatus.Text = Text(data, "error");
             return;
         }
         modelCatalog = data;
@@ -130,8 +135,8 @@ internal sealed partial class WorkspaceWindow
 
     private void SaveModelChoice()
     {
-        settings["modelChoice"] = Selected(modelPicker);
-        settings["reasoning"] = Selected(reasoningPicker);
+        settings[ModelKey] = Selected(modelPicker);
+        settings[ReasoningKey] = Selected(reasoningPicker);
     }
 
     private static int BoundedInteger(string text, int fallback, int min, int max)

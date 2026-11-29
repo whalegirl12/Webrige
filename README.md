@@ -1,17 +1,19 @@
 # Webrige
 
-Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息和附件交给本机的 DeepSeek Harness，再把回复和任务成果发回微信。可以自己选人设、调整模型和推理档位，也可以让助理用工具处理文件。
+Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息和附件交给本机的 DeepSeek Harness 或 Codex，再把回复和任务成果发回微信。可以自己选人设、调整模型和推理档位，也可以让助理用工具处理文件。
 
 ## 下载和使用
 
 从 [Releases](https://github.com/Banan1cee/Webrige/releases) 下载 Windows x64 安装程序。
 
-1. 打开 DeepSeek Harness，登录并选定工作区。
+1. 在 DeepSeek Harness 或 Codex 登录，然后在 Webrige 的「模型与推理」选择引擎和工作区。
 2. 在桌面微信登录后打开 Webrige，在「微信桥接」启动桥接并接入要使用的会话。
 3. 在「人设」载入预设。修改职业、外观、性格、背景和说话方式后，点「保存人设」。也可以在「编辑方式」选择「完全自定义提示词」，自己写完整人设。Webrige 会在提示词前加上工具和权限规则。
 4. 可以从微信发来图片或文档，再说明要如何处理。如果需要回传，在任务里明确说「把修改后的文件发给我」。
 
-初次配置、回复权限、语音和诊断说明见 [使用说明](使用说明.txt)。Codex、豆包和 WorkBody 已有引擎接入点，当前使用 DeepSeek Harness。
+初次配置、回复权限、语音和诊断说明见 [使用说明](使用说明.txt)。豆包和 WorkBody 的引擎接入点已预留。
+
+连续消息的等待和按发言人合并参考了 Xiaokun2233 在鲸鱼女孩提交的改动。 [鲸鱼女孩 PR #157](https://github.com/Banan1cee/whale_girl/pull/157)
 
 ## 从源码构建
 

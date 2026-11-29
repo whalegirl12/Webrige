@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from acp_client import find_harness, harness_home, workspaces
+from codex_client import find_codex
 from conversation import ConversationService, Store, matches_token, settings_at
 from engines import EngineRouter
 from media_features import asr_runtime, sync_voice
@@ -191,7 +192,8 @@ def main():
 
     def catalog():
         current = settings_at(settings_path)
-        emit('catalog', harness=find_harness(current.get('harness', '')), workspaces=workspaces(harness_home()))
+        emit('catalog', harness=find_harness(current.get('harness', '')), codex=find_codex(current.get('codexPath', '')),
+             workspaces=workspaces(harness_home()))
 
     catalog()
     if args.catalog:

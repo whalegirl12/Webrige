@@ -85,7 +85,7 @@ export function apply(ctx, config) {
   ctx.on('tools/pre-execute', (exec, next) => {
     if (exec.name === 'exit_steam') return ask()
     if (exec.name === 'document' || exec.name === 'mcp__webrige_wechat__document') return next()
-    if (exec.name === 'send_file' || exec.name === 'mcp__webrige_wechat__send_file') return next()
+    if (['send_file', 'pat', 'mcp__webrige_wechat__send_file', 'mcp__webrige_wechat__pat'].includes(exec.name)) return next()
     if (trusted) return next()
     if (exec.name === 'read' || exec.name === 'read_image') {
       const args = exec.arguments

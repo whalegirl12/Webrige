@@ -114,6 +114,10 @@ class AcpError(RuntimeError):
     pass
 
 
+class TurnInterrupted(Exception):
+    """A newer message has replaced a reply that has not been sent."""
+
+
 def config_option(options, *names):
     return next((option for option in options if option.get('id') in names or option.get('category') in names), {})
 
@@ -142,6 +146,7 @@ class AcpClient:
         self.answers = []
         self.tool_calls = {}
         self.active_session = None
+        self.control = None
         self.inline_images = False
         self.policy_ready = threading.Event()
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -180,6 +185,13 @@ class AcpClient:
         self.write(id=sequence, method=method, params=params)
         deadline = time.monotonic() + timeout
         while not self.stopping.is_set():
+            if self.control and self.control.cancelled.is_set():
+                if self.active_session:
+                    try:
+                        self.write(method='session/cancel', params={'sessionId': self.active_session})
+                    except AcpError:
+                        pass
+                raise TurnInterrupted()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AcpError('DeepSeek Harness 等待超时。')
@@ -226,6 +238,10 @@ class AcpClient:
             if content.get('type') == 'text' and isinstance(content.get('text'), str):
                 self.answers.append(content['text'])
         elif update.get('sessionUpdate') == 'tool_call':
+            title = str(update.get('title') or '').casefold()
+            if self.control and update.get('kind') not in {'read', 'search', 'fetch', 'think'} and not any(
+                    title == name or title.endswith('__' + name) for name in ('ocr', 'computer_info', 'read', 'glob', 'grep')):
+                self.control.protect()
             if identifier := update.get('toolCallId'):
                 self.tool_calls[identifier] = {key: update[key] for key in ('title', 'rawInput') if key in update}
             self.on_event('tool', message=str(update.get('title') or '正在调用工具')[:240])
@@ -233,8 +249,9 @@ class AcpClient:
             if record := self.tool_calls.get(update.get('toolCallId')):
                 record.update({key: update[key] for key in ('title', 'rawInput') if key in update})
 
-    def prompt(self, identifier, parts):
+    def prompt(self, identifier, parts, control=None):
         self.active_session = identifier
+        self.control = control
         self.answers = []
         self.tool_calls.clear()
         try:
@@ -247,6 +264,7 @@ class AcpClient:
             return result
         finally:
             self.active_session = None
+            self.control = None
             self.answers = []
             self.tool_calls.clear()
 
@@ -324,7 +342,7 @@ class Harness:
         self.client = AcpClient(process, self.stopping, self.on_event, self.permissions)
         try:
             initialized = self.client.call('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
-                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.6'}})
+                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.7'}})
             self.client.inline_images = (initialized.get('agentCapabilities', {}).get('promptCapabilities', {})
                                          .get('image') is True)
             if not self.client.policy_ready.wait(3):
@@ -381,7 +399,7 @@ class Harness:
                 return choice
         return ''
 
-    def execute(self, settings, system, previous, remember, text, context, attachments=()):
+    def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
         workspace, stamp = self.ensure(settings, system)
         model, reasoning = settings.get('modelChoice', ''), settings.get('reasoning', '')
         images = {item['path']: inline_image(Path(item['path']), item['mime'])
@@ -440,8 +458,10 @@ class Harness:
             if image_status:
                 background += '\n\n【附件传递的真实状态】\n' + '\n'.join(image_status)
             parts = [{'type': 'text', 'text': background}, {'type': 'text', 'text': text}, *extra]
-            return self.client.prompt(identifier, parts)
-        except (AcpError, OSError):
+            if control and control.cancelled.is_set():
+                raise TurnInterrupted()
+            return self.client.prompt(identifier, parts, control)
+        except (AcpError, OSError, TurnInterrupted):
             self.close()
             raise
         finally:

@@ -16,6 +16,7 @@ import time
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from acp_client import find_harness, harness_home
+from codex_client import find_codex
 from wechat_accounts import account_directory
 
 
@@ -124,10 +125,14 @@ def snapshot(install, state, settings, health, last_seen, ready, uptime, port):
         (install / 'ffmpeg.exe').is_file() or list((install / 'python/Lib/site-packages/imageio_ffmpeg/binaries').glob('ffmpeg*.exe')))
     add('FFmpeg', ffmpeg, '转换微信媒体的组件可用。' if ffmpeg else '当前未检测到 FFmpeg，部分微信媒体转换可能受影响。')
     engine = settings.get('engine', 'deepseek')
-    installed = engine == 'deepseek' and bool(find_harness(settings.get('harness', '')))
-    add('模型引擎', installed, '已找到 DeepSeek Harness。' if installed else '没有找到已启用的模型引擎。')
-    signed_in = installed and (harness_home() / '.credentials.yaml').is_file()
-    add('模型账号', signed_in, '检测到 Harness 登录记录，有效性以实际请求为准。' if signed_in else '请在 DeepSeek Harness 桌面端登录。')
+    label = 'Codex' if engine == 'codex' else 'DeepSeek Harness'
+    installed = bool(find_codex(settings.get('codexPath', ''))) if engine == 'codex' else (
+        engine == 'deepseek' and bool(find_harness(settings.get('harness', ''))))
+    add('模型引擎', installed, '已找到 ' + label + '。' if installed else '没有找到已启用的模型引擎。')
+    account_path = (Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
+                    if engine == 'codex' else harness_home() / '.credentials.yaml')
+    signed_in = installed and account_path.is_file()
+    add('模型账号', signed_in, '检测到 ' + label + ' 登录记录，有效性以实际请求为准。' if signed_in else '请在 ' + label + ' 桌面端登录。')
     absent = [name for name in RUNTIME_FILES if not (install / name).is_file()]
     add('运行时清单', not absent, 'Python、Node.js、文档和语音组件齐备。' if not absent else '缺少：' + '、'.join(absent))
     wheelhouse = any((install / name).is_dir() for name in ('wheelhouse', 'runtime/wheelhouse', 'python/wheelhouse'))

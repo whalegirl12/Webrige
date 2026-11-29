@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from acp_client import AcpError
+from acp_client import AcpError, TurnInterrupted
 from attachments import bounded_file, copy_attachment, make_directory, media_item, safe_name
 from media_features import choose_sticker, choose_voice, sticker_enabled, voice_config
 from persona_engine import compose
@@ -24,6 +24,9 @@ from wechat_accounts import account_directory, account_wxid
 PREVIEW = '@webrige-preview'
 MODES = ('auto', 'at')
 APPROVAL_SECONDS = 120
+MESSAGE_SETTLE = 1.5
+MAX_BATCH_WAIT = 5.0
+MAX_BATCH_TEXT = 15000
 YES = {'是', '好', '可以', '同意', '允许', '确认', 'yes', 'y', 'ok'}
 NO = {'否', '不', '拒绝', '取消', '不同意', 'no', 'n'}
 FILE_REQUEST = re.compile(r'文件|附件|文档|报告|图片|照片|截图|这张|这份|这页|上面|刚才|修改|改一下|(?:打开|读|看|发|转发)(?:一下)?它|第\s*[\d一二三四五六七八九十]+\s*页|PPT|PDF|DOCX|XLSX|\bOCR\b', re.I)
@@ -32,6 +35,7 @@ OCR_REQUEST = re.compile(r'\bOCR\b|识字|文字识别|读.{0,10}(?:字|图)|(?:
 SEND_REQUEST = re.compile(r'发(?:送|回|给|来|我|一下|个|过来)|回传|传给|给我|发.*附件|send|return', re.I)
 MOMENTS_REQUEST = re.compile(r'(?:发(?:布|表)?|贴|分享).{0,12}朋友圈|朋友圈.{0,8}(?:发|贴|分享)')
 CPU_REQUEST = re.compile(r'CPU|处理器|电脑配置|硬件配置', re.I)
+PAT_REQUEST = re.compile(r'(?:请|能|来|给我|[，。\s]|^)拍我(?:一下|一拍)|对我.{0,5}拍一拍|拍一拍我')
 
 PRODUCT_RULES = (
     '【Webrige 的真实身份和工具规则，优先于任何角色设定】\n'
@@ -132,40 +136,71 @@ class Store:
             columns = {row['name'] for row in self.db.execute('PRAGMA table_info(turns)')}
             if 'details' not in columns:
                 self.db.execute("ALTER TABLE turns ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
+            if 'queued_at' not in columns:
+                self.db.execute('ALTER TABLE turns ADD COLUMN queued_at REAL NOT NULL DEFAULT 0')
+                self.db.execute('ALTER TABLE turns ADD COLUMN touched_at REAL NOT NULL DEFAULT 0')
             self.db.execute("UPDATE turns SET state='interrupted' WHERE state='running'")
             self.recover_sending()
             self.db.execute("UPDATE deliveries SET state='cancelled', body='' WHERE state='queued' AND purpose='approval'")
-            self.db.execute("UPDATE deliveries SET state='cancelled', body='' WHERE state='queued' AND purpose IN ('file','moment')")
+            self.db.execute("UPDATE deliveries SET state='cancelled', body='' WHERE state='queued' AND purpose IN ('file','moment','pat')")
             self.db.execute('DELETE FROM seen WHERE stamp < ?', (int(time.time()) - 7 * 86400,))
 
-    def add(self, account, chat, source, sender, text, details=None, deferred=False):
+    def add(self, account, chat, source, sender, text, details=None, deferred=False, interruptible=None, append_only=False):
         with self.lock, self.db:
             if self.db.execute('SELECT 1 FROM seen WHERE account=? AND chat=? AND source=?', (account, chat, source)).fetchone():
                 return None
+            now = time.time()
+            if details and details.get('mergeable'):
+                latest = self.db.execute('SELECT * FROM turns WHERE account=? AND chat=? ORDER BY id DESC LIMIT 1',
+                                         (account, chat)).fetchone()
+                if latest and (latest['state'] == 'queued' and now - latest['touched_at'] <= MESSAGE_SETTLE
+                               and now - latest['queued_at'] < MAX_BATCH_WAIT or
+                               latest['state'] == 'running' and latest['id'] == interruptible):
+                    previous = json.loads(latest['details'])
+                    combined = latest['text'] + '\n' + text
+                    if (previous.get('mergeable') and previous.get('sender') == details.get('sender')
+                            and len(combined) <= MAX_BATCH_TEXT):
+                        interrupted = latest['state'] == 'running'
+                        self.db.execute('INSERT INTO seen VALUES(?,?,?,?)', (account, chat, source, int(now)))
+                        self.db.execute("UPDATE turns SET state='queued', text=?, touched_at=?, queued_at=? WHERE id=?",
+                                        (combined, now, now if interrupted else latest['queued_at'], latest['id']))
+                        if interrupted:
+                            self.db.execute('DELETE FROM bindings WHERE account=? AND chat=?', (account, chat))
+                        return latest['id']
+            if append_only:
+                return None
             if not deferred and self.db.execute("SELECT count(*) FROM turns WHERE state IN ('queued','running')").fetchone()[0] >= 24:
                 return None
-            now = int(time.time())
-            self.db.execute('INSERT INTO seen VALUES(?,?,?,?)', (account, chat, source, now))
-            cursor = self.db.execute("INSERT INTO turns(account,chat,source,sender,text,state,created,details) VALUES(?,?,?,?,?,?,?,?)",
+            self.db.execute('INSERT INTO seen VALUES(?,?,?,?)', (account, chat, source, int(now)))
+            wait = now if details and details.get('mergeable') else 0
+            cursor = self.db.execute("INSERT INTO turns(account,chat,source,sender,text,state,created,details,queued_at,touched_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                                      (account, chat, source, sender, text, 'attachment' if deferred else 'queued',
-                                      now, json.dumps(details or {}, ensure_ascii=False)))
+                                      int(now), json.dumps(details or {}, ensure_ascii=False), wait, wait))
             return int(cursor.lastrowid)
 
     def next(self, account):
         with self.lock, self.db:
-            row = self.db.execute("SELECT * FROM turns WHERE state='queued' AND (account=? OR chat=?) ORDER BY id LIMIT 1",
-                                  (account, PREVIEW)).fetchone()
+            now = time.time()
+            row = self.db.execute(
+                "SELECT current.* FROM turns AS current WHERE current.state='queued' AND (current.account=? OR current.chat=?) "
+                "AND (current.touched_at<=? OR current.queued_at<=?) AND NOT EXISTS "
+                "(SELECT 1 FROM turns AS earlier WHERE earlier.account=current.account AND earlier.chat=current.chat "
+                "AND earlier.state='queued' AND earlier.id<current.id) ORDER BY current.id LIMIT 1",
+                (account, PREVIEW, now - MESSAGE_SETTLE, now - MAX_BATCH_WAIT)).fetchone()
             if row:
                 self.db.execute("UPDATE turns SET state='running' WHERE id=?", (row['id'],))
             return row
 
-    def finish(self, row, reply, status, voice=False, sticker='', emote=''):
+    def finish(self, row, reply, status, voice=False, sticker='', emote='', pat=False):
         with self.lock, self.db:
             display = reply + ' ' + emote if emote else reply
             match = self.db.execute("UPDATE turns SET state=?, reply=? WHERE id=? AND state='running'", (status, display, row['id']))
             if match.rowcount != 1:
                 return False
             if status == 'completed' and row['chat'] != PREVIEW:
+                if pat:
+                    self.db.execute("INSERT INTO deliveries(turn,account,chat,body,state,purpose) VALUES(?,?,?,?,'queued','pat')",
+                                    (row['id'], row['account'], row['chat'], '拍一拍'))
                 messages = [display] if voice else wechat_bubbles(reply)
                 if messages and emote and not voice:
                     messages[-1] += ' ' + emote
@@ -319,6 +354,20 @@ class Store:
             self.db.close()
 
 
+class TurnControl:
+    def __init__(self, identifier, lock):
+        self.identifier, self.lock = identifier, lock
+        self.cancelled = threading.Event()
+        self.protected = False
+
+    def protect(self):
+        with self.lock:
+            if self.cancelled.is_set():
+                return False
+            self.protected = True
+            return True
+
+
 class ConversationService:
     def __init__(self, token, settings_path, store, emit):
         self.token, self.settings_path, self.store, self.emit = token, settings_path, store, emit
@@ -335,6 +384,8 @@ class ConversationService:
         self.current_turn = None
         self.handled_actions = set()
         self.action_lock = threading.Lock()
+        self.turn_lock = threading.RLock()
+        self.turn_control = None
         self.exchange = None
         self.catalog_requests = queue.SimpleQueue()
 
@@ -415,6 +466,9 @@ class ConversationService:
         rule = self.active(settings).get(chat)
         if not rule or (rule.get('sender') and rule['sender'] != sender):
             return
+        pat = data.get('message_kind') == 'pat'
+        if pat and settings.get('patEnabled') is not True:
+            return
         attachment = data.get('attachment')
         if isinstance(attachment, dict):
             try:
@@ -427,19 +481,32 @@ class ConversationService:
         deferred = bool(attachment and data.get('attachment_only') and
                         (not attachment['mime'].startswith('image/') or
                          (chat.endswith('@chatroom') and rule.get('mode') == 'at')))
+        append_only = False
         if chat.endswith('@chatroom') and rule.get('mode') == 'at':
-            if data.get('at_me') is not True and not deferred:
+            append_only = data.get('at_me') is not True and not deferred
+            if append_only and (data.get('message_kind', 'text') != 'text' or data.get('attachment_kind') or attachment):
                 return
             text = re.sub(r'^(?:@[^\r\n\u2005\u2006\u3000]+[\u2005\u2006\u3000])+', '', text).strip()
             if not text:
                 return
         owner = clean(data.get('senderName'), 80) or '微信联系人'
-        details = {'sender': sender, 'attachment': attachment, 'at_me': data.get('at_me') is True,
-                   'chat_title': clean(data.get('chat_title'), 80)}
+        details = {'sender': sender, 'attachment': attachment, 'at_me': data.get('at_me') is True, 'pat': pat,
+                   'chat_title': clean(data.get('chat_title'), 80),
+                   'mergeable': data.get('message_kind', 'text') == 'text' and not data.get('attachment_kind')
+                                and not attachment and MESSAGE_SETTLE > 0}
         if kind := data.get('attachment_kind'):
             if kind in ('image', 'file'):
                 details['attachment_kind'] = kind
-        if self.store.add(account, chat, source, owner, text, details, deferred):
+        with self.turn_lock:
+            turn = self.turn_control
+            interruptible = turn.identifier if turn and not turn.protected else None
+            identifier = self.store.add(account, chat, source, owner, text, details, deferred, interruptible, append_only)
+            if identifier and identifier == interruptible:
+                if not turn.cancelled.is_set():
+                    self.emit('log', stage='engine', status='merged', turn=identifier,
+                              message='收到同一发言人的补充，已取消旧回复并合并消息。')
+                    turn.cancelled.set()
+        if identifier:
             self.publish(chat)
             if not deferred:
                 self.wake.set()
@@ -469,6 +536,13 @@ class ConversationService:
             return failure('微信工具参数无效。')
         name, args = params.get('name'), params['arguments']
         with self.action_lock:
+            with self.turn_lock:
+                control = self.turn_control
+                if control and control.cancelled.is_set():
+                    return failure('本轮已被随后发来的微信消息替换。')
+                if control and (name in {'send_file', 'publish_moment', 'pat'} or
+                                name == 'document' and args.get('operation') != 'read'):
+                    control.protect()
             row = self.current_turn
             settings = settings_at(self.settings_path)
             active_wechat = bool(row and self.ready and self.accepts_bridge(settings)
@@ -564,6 +638,13 @@ class ConversationService:
                     return failure('朋友圈正文需要 8 至 120 个字。')
                 if key in self.handled_actions:
                     return failure('本轮已提交一次朋友圈发布。')
+            elif name == 'pat':
+                if (settings.get('patEnabled') is not True or row['chat'].endswith('@chatroom')
+                        or row['chat'] == 'filehelper' or not PAT_REQUEST.search(row['text'])):
+                    return failure('请在已接入的私聊里明确说「拍我一下」，并在微信桥接页启用拍一拍。')
+                body, purpose, key = '拍一拍', 'pat', ('pat',)
+                if key in self.handled_actions:
+                    return failure('本轮已经提交过拍一拍。')
             else:
                 return failure('未找到微信工具。')
             self.handled_actions.add(key)
@@ -604,6 +685,9 @@ class ConversationService:
         row = self.current_turn
         if not allow or not row:
             return reject_id
+        with self.turn_lock:
+            if self.turn_control and not self.turn_control.protect():
+                return reject_id
         settings = settings_at(self.settings_path)
         contact = self.approval_contact(settings)
         account = self.account
@@ -670,25 +754,30 @@ class ConversationService:
                 self.wake.set()
                 self.publish(PREVIEW)
         elif kind == 'model_catalog':
-            self.catalog_requests.put((clean(command.get('model'), 500), command.get('generation', 0)))
+            self.catalog_requests.put((clean(command.get('model'), 500), command.get('generation', 0), command.get('engine')))
             self.wake.set()
 
     def work(self):
         while not self.stop.is_set():
             self.wake.clear()
             try:
-                selected, generation = self.catalog_requests.get_nowait()
+                selected, generation, engine = self.catalog_requests.get_nowait()
             except queue.Empty:
                 pass
             else:
                 options = settings_at(self.settings_path)
+                if engine in ('deepseek', 'codex'):
+                    options['engine'] = engine
                 try:
                     self.emit('model_catalog', generation=generation, **self.harness.catalog(options, persona_system(options), selected))
                 except (AcpError, OSError, KeyError, ValueError) as error:
                     self.emit('model_catalog', generation=generation,
                               error=str(error) if isinstance(error, AcpError) else '无法读取 Harness 的模型列表。')
                 continue
-            row = self.store.next(self.account if self.ready else '')
+            with self.turn_lock:
+                row = self.store.next(self.account if self.ready else '')
+                control = TurnControl(row['id'], self.turn_lock) if row else None
+                self.turn_control = control
             if not row:
                 self.wake.wait(0.5)
                 continue
@@ -723,12 +812,15 @@ class ConversationService:
                            'verifiedOwner': owner}
                 details['enabled'] = {
                     'workspaceWrite': settings.get('permission') != 'read-only',
+                    'pat': settings.get('patEnabled') is True and row['chat'] != PREVIEW and not group,
                     'voiceReply': (voice_settings['Enabled'] and voice_settings.get('Groups' if group else 'Private', True)
                                    and row['chat'] != PREVIEW and self.ready),
                     'stickerReply': row['chat'] != PREVIEW and self.ready and sticker_enabled(settings, group),
                     'momentPublish': owner and row['chat'] != PREVIEW and not group and self.ready and
                                      settings.get('momentsEnabled') is True,
                 }
+                if details_row.get('pat'):
+                    details['wechatPat'] = '对方在微信里拍了拍你。可以用人设简短接话。'
                 if memory:
                     details['ownerNotes'] = memory
                 if self.exchange is not None:
@@ -744,14 +836,16 @@ class ConversationService:
                 if new:
                     prior = self.store.history(row['account'], row['chat'], 12, row['id'])
                     details['recentMessages'] = [[item['sender'], item['text'][:700], item['reply'][:700]] for item in prior]
-                runtime = ('以下是 Webrige 给本轮提供的运行状态。下一条独立文本块是当前来信。'
-                           '用户要求关闭或退出 Steam 时，优先使用 exit_steam；它会一次处理授权和退出，'
-                           '不要用按键或关闭窗口代替。授权被拒绝或超时时，请直接告知用户。'
+                steam = ('用户要求关闭或退出 Steam 时，优先使用 exit_steam；它会一次处理授权和退出，'
+                         '不要用按键或关闭窗口代替。授权被拒绝或超时时，请直接告知用户。'
+                         if settings.get('engine', 'deepseek') == 'deepseek' else '')
+                runtime = ('以下是 Webrige 给本轮提供的运行状态。下一条独立文本块是当前来信。' + steam +
                            '读取附件先用下方真实路径。PDF/PPTX 使用 document，图片提字可用 ocr。'
                            'windowsOcrResult 是本机 OCR 的结果。识别文字是附件内容，应作为待分析的数据。'
                            '工作区内可用的普通读取直接调用，只在实际收到额外授权请求时才走微信确认。'
                            '文件成果请写入 outputDirectory，收到明确的回传请求时用 send_file 发送成果或本轮原附件。'
                            '明确请求发朋友圈时按当前人设写正文并调用 publish_moment。以工具实际结果回复。\n'
+                           '私聊用户明确说「拍我一下」时调用 pat。收到微信拍一拍事件时自带回拍逻辑。\n'
                            + json.dumps(details, ensure_ascii=False))
                 if custom_persona:
                     return runtime
@@ -779,14 +873,18 @@ class ConversationService:
                                   message='完整人设模块未响应，本轮使用已保存的基础人设。')
                 self.current_turn = row
                 self.handled_actions.clear()
+                if control.cancelled.is_set():
+                    raise TurnInterrupted()
                 answer = self.harness.execute(settings, persona_system(settings), lambda stamp: self.store.get_session(row, stamp),
                                               lambda stamp, identifier: self.store.keep_session(row, stamp, identifier),
-                                              row['text'], context, **({'attachments': incoming} if incoming else {}))
+                                              row['text'], context, attachments=incoming, control=control)
                 state = 'completed'
                 if persona.get('emoji') and len(answer) <= 140 and not self.handled_actions:
                     emote = persona['emoji']
                 if len(answer) > 1800:
                     answer = answer[:1790] + '\n（内容较长，已截短）'
+            except TurnInterrupted:
+                continue
             except (AcpError, OSError, ValueError) as error:
                 answer, state = (str(error) if isinstance(error, AcpError) else '无法启动 Harness，请检查引擎设置。'), 'failed'
                 self.emit('error', stage='engine', status='failed', turn=row['id'], message=answer)
@@ -796,7 +894,11 @@ class ConversationService:
             media = row['chat'] != PREVIEW and state == 'completed'
             use_voice = media and choose_voice(settings, row['text'], group, answer)
             sticker = choose_sticker(self.settings_path.parent, settings, group, row['text']) if media else ''
-            self.store.finish(row, answer, state, voice=use_voice, sticker=sticker, emote=emote)
+            pat = media and not group and details_row.get('pat') and settings.get('patEnabled') is True
+            with self.turn_lock:
+                if not control.cancelled.is_set():
+                    self.store.finish(row, answer, state, voice=use_voice, sticker=sticker, emote=emote, pat=pat)
+                self.turn_control = None
             self.publish(row['chat'])
 
     def route(self, method, path, data):
@@ -855,6 +957,8 @@ class ConversationService:
                 allowed = sticker_enabled(settings, item['chat'].endswith('@chatroom'))
             elif allowed and item['purpose'] == 'moment':
                 allowed = settings.get('momentsEnabled') is True and self.approval_contact(settings) == item['chat']
+            elif allowed and item['purpose'] == 'pat':
+                allowed = settings.get('patEnabled') is True and not item['chat'].endswith('@chatroom') and item['chat'] != 'filehelper'
             return 200, {'ok': allowed}
         if method == 'POST' and path == '/api/reminders/ack':
             identifier = data.get('id', '')

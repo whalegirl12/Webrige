@@ -1,6 +1,7 @@
 """Select a session engine independently of persona, transport and delivery."""
 
 from acp_client import AcpError, Harness
+from codex_client import Codex
 
 
 ENGINES = {
@@ -13,7 +14,7 @@ ENGINES = {
 
 class EngineRouter:
     def __init__(self, state, stopping, emit, permissions, tools, factories=None):
-        self.factories = {'deepseek': Harness} if factories is None else factories
+        self.factories = {'deepseek': Harness, 'codex': Codex} if factories is None else factories
         self.arguments = (state, stopping, emit, permissions)
         self.tools = tools
         self.current = None
@@ -40,12 +41,12 @@ class EngineRouter:
     def workspace(self, settings):
         return self.engine(settings).workspace(settings)
 
-    def execute(self, settings, system, previous, remember, text, context, attachments=()):
+    def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
         engine = self.engine(settings)
         key = self.key
         return engine.execute(settings, system, lambda stamp: previous(key + ':' + stamp),
                               lambda stamp, session: remember(key + ':' + stamp, session),
-                              text, context, attachments=attachments)
+                              text, context, attachments=attachments, control=control)
 
     def close(self):
         if self.current is not None:

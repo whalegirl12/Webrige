@@ -23,6 +23,7 @@ sys.path[:0] = [str(ROOT / 'bridge'), str(ROOT / 'examples')]
 import engine as bridge
 from app import BridgeRuntime
 import moments
+from pat import looks_like_pat, parse_pat, targets_self
 
 bridge.WEBRIGE_UIA_ONLY = True
 bridge.WEBRIGE_REQUIRE_WINDOW_OWNERSHIP = True
@@ -57,6 +58,9 @@ moments.MomentsReader = DisabledMoments
 
 
 class WebrigeBridge(BridgeRuntime):
+    def _pat_feature_on(self):
+        return settings_at(SETTINGS).get('patEnabled') is True
+
     def account_send_allowed(self, where, engine=None):
         selected = account_directory(settings_at(SETTINGS))
         if not selected or selected != self.db.account or not super().account_send_allowed(where, engine):
@@ -109,6 +113,13 @@ class WebrigeBridge(BridgeRuntime):
     def on_message(self, msg, listener):
         chat = msg.get('username') or ''
         sender = msg.get('sender_username') or ''
+        raw = msg.get('content') or ''
+        mtype = msg.get('type')
+        type_code = msg.get('local_type', msg.get('type_code'))
+        structured_pat = mtype in {'系统消息', '文件/链接/卡片'} or type_code in {62, (62 << 32) | 49}
+        event = parse_pat(raw) if structured_pat and looks_like_pat('系统消息', raw) else None
+        if event and not sender and not chat.endswith('@chatroom'):
+            sender = chat
         try:
             created = float(msg.get('create_time') or 0)
         except (TypeError, ValueError):
@@ -116,12 +127,12 @@ class WebrigeBridge(BridgeRuntime):
         if (not chat or not sender or sender == self.me or not msg.get('local_id') or
                 not created or created < int(bridge.START_TS) or time.time() - created > bridge.STALE_AFTER):
             return
-        if (msg.get('type') not in ('文本', '引用', '引用消息', '语音', '表情', '动画表情')
+        if (not event and mtype not in ('文本', '引用', '引用消息', '语音', '表情', '动画表情')
                 and not self.attachment_kind(msg)):
             return
-        self.pipeline.submit(chat, self.forward, dict(msg), chat, sender)
+        self.pipeline.submit(chat, self.forward, dict(msg), chat, sender, event)
 
-    def forward(self, msg, chat, sender):
+    def forward(self, msg, chat, sender, pat_event=None):
         from receiver_mixin import parse_quote_content, quote_content_text
 
         group = chat.endswith('@chatroom')
@@ -130,7 +141,14 @@ class WebrigeBridge(BridgeRuntime):
             content = bridge._GROUP_SENDER_PREFIX_RE.sub('', content, count=1).strip()
         attachment = None
         kind = self.attachment_kind(msg)
-        if kind or msg.get('type') in ('语音', '表情', '动画表情'):
+        if pat_event:
+            names = self._pat_self_names(chat)
+            if (not self._pat_feature_on() or not targets_self(pat_event, names)
+                    or targets_self({'target': pat_event.get('source')}, names)
+                    or time.time() - float(getattr(self, 'PAT_SENT', {}).get(chat, 0) or 0) < 15):
+                return
+            content = '对方在微信里拍了拍你。'
+        elif kind or msg.get('type') in ('语音', '表情', '动画表情'):
             settings = settings_at(SETTINGS)
             rule = routes(settings, self.db.wxid).get(chat)
             if not rule or not rule.get('enabled', True) or (rule.get('sender') and rule['sender'] != sender):
@@ -164,9 +182,9 @@ class WebrigeBridge(BridgeRuntime):
         if not content:
             return
         display = self.db.get_nickname(sender) or '微信联系人'
-        if bridge.is_system_notice(chat, display, content):
+        if not pat_event and bridge.is_system_notice(chat, display, content):
             return
-        mention = False
+        mention = bool(pat_event)
         if group and '@' in content:
             mention = bridge.mention_meta.self_mentioned(self.db, chat, msg, self.self_identity_ids())
             if mention is None:
@@ -174,6 +192,7 @@ class WebrigeBridge(BridgeRuntime):
                 mention = bool(bridge.mention.analyze(content, names, self.display_name(chat))['addressed'])
         payload = {'account_id': self.db.wxid, 'chat_id': chat, 'sender_id': sender, 'senderName': display,
                    'text': content, 'at_me': bool(mention),
+                   'message_kind': 'pat' if pat_event else 'text' if msg.get('type') == '文本' else 'other',
                    'attachment': attachment, 'attachment_only': bool(kind), 'attachment_kind': kind,
                    'chat_title': self.display_name(chat),
                    'created_at': msg.get('create_time'),
@@ -258,6 +277,8 @@ class WebrigeBridge(BridgeRuntime):
             name = self.display_name(target)
             identifier = item['id']
             kind = item.get('delivery', 'reply')
+            if kind == 'pat':
+                return bool(self.media_allowed(identifier) and self.send_pat(name, target))
             if kind == 'voice' and self.media_allowed(identifier):
                 outcome = {}
                 if self.send_voice_reply(text, name, target, cancelled=lambda: not self.media_allowed(identifier), outcome=outcome):

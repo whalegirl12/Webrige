@@ -13,6 +13,8 @@ def definition(name, description, field, detail):
 
 
 TOOLS = [
+    {'name': 'pat', 'description': '按当前私聊联系人明确提出的请求，在当前微信私聊拍对方一下。',
+     'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
     {'name': 'computer_info', 'description': '读取 Webrige 所在这台 Windows 电脑的实际 CPU 型号。只在用户询问 CPU 或处理器型号时调用。',
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
     definition('ocr', '用本机 Windows OCR 识别本轮微信图片上的文字。', 'path', '本轮微信图片附件的路径'),
@@ -30,9 +32,9 @@ TOOLS = [
 ]
 
 
-def handle(method, params):
+def handle(method, params, environment=None):
     if method == 'initialize':
-        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.6'},
+        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.7'},
                 'capabilities': {'tools': {}}}
     if method == 'ping':
         return {}
@@ -40,10 +42,11 @@ def handle(method, params):
         return {'tools': TOOLS}
     if method != 'tools/call':
         raise KeyError(method)
-    request = Request(os.environ['WEBRIGE_TOOL_URL'],
+    environment = os.environ if environment is None else environment
+    request = Request(environment['WEBRIGE_TOOL_URL'],
                       data=json.dumps(params, ensure_ascii=False).encode('utf-8'),
                       headers={'Content-Type': 'application/json', 'x-whale-bridge': '1',
-                               'x-bot-token': os.environ['WEBRIGE_TOOL_TOKEN']})
+                               'x-bot-token': environment['WEBRIGE_TOOL_TOKEN']})
     try:
         with urlopen(request, timeout=125) as stream:
             reply = json.load(stream)
