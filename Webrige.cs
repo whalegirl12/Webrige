@@ -19,7 +19,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Webrige")]
 [assembly: System.Reflection.AssemblyProduct("Webrige")]
-[assembly: System.Reflection.AssemblyVersion("0.4.5.0")]
+[assembly: System.Reflection.AssemblyVersion("0.4.6.0")]
 
 internal static class Program
 {
@@ -104,7 +104,6 @@ internal sealed partial class WorkspaceWindow : Window
     private string engineStatus = "待启动";
     private string historyChat = "";
     private TextBlock bridgeValue, engineValue, accountStatus, uiaStatus;
-    private TextBox diagnosticBox;
     private ScrollViewer conversationScroll;
     private StackPanel conversationPanel;
     private ComboBox contactPicker;
@@ -175,6 +174,15 @@ internal sealed partial class WorkspaceWindow : Window
         settings.Remove("wechatAccount");
         settings.Remove("routes");
         contacts.Clear();
+        Navigate("diagnostics");
+        ReadEvent(json.Serialize(Record("event", "diagnostic_report", "items", new[] {
+            Record("name", "本地内核", "ok", true, "detail", "运行中"),
+            Record("name", "UIA 可用", "ok", false, "detail", "控件树未就绪") })));
+        if (diagnosticCheckList.Children.Count != 2 ||
+            ((TextBlock)((DockPanel)diagnosticCheckList.Children[1]).Children[0]).Text != "✕")
+            throw new InvalidDataException("诊断未标出失败检查。");
+        diagnosticChecks.Clear();
+        diagnosticHint = "";
         string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
         Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
         var visual = (UIElement)Content;
@@ -351,7 +359,7 @@ internal sealed partial class WorkspaceWindow : Window
         brand.Margin = new Thickness(5, 0, 0, 34);
         DockPanel.SetDock(brand, Dock.Top);
         sidebar.Children.Add(brand);
-        var version = Label("Webrige  0.4.5", 11, false, "#A7C6BF");
+        var version = Label("Webrige  0.4.6", 11, false, "#A7C6BF");
         version.Margin = new Thickness(10, 0, 0, 0);
         DockPanel.SetDock(version, Dock.Bottom);
         sidebar.Children.Add(version);
@@ -405,7 +413,7 @@ internal sealed partial class WorkspaceWindow : Window
         approvalSearch = null;
         conversationPanel = null;
         bridgeValue = engineValue = null;
-        diagnosticBox = null;
+        if (diagnosticTimer != null) { diagnosticTimer.Stop(); diagnosticTimer = null; }
         bridgeStart = bridgeStop = bridgeRestart = null;
         accountStatus = uiaStatus = null;
         modelPicker = reasoningPicker = null;
@@ -838,7 +846,8 @@ internal sealed partial class WorkspaceWindow : Window
         bridgeRestart = Action("重启桥接", delegate { BridgeCommand("restart_bridge"); });
         page.Children.Add(AccountCard());
         page.Children.Add(Card(Column(Label("桥接状态", 12, true, "#52686B"), Gap(4), bridgeValue, Gap(10), Row(bridgeStart, bridgeStop, bridgeRestart))));
-        var controls = Column(Label("接入一个聊天", 16, true), Gap(10));
+        var controls = Column(Label("接入一个聊天", 16, true), Gap(5),
+            Label("候选来自所选账号的微信聊天列表。", 12, false, "#52686B"), Gap(10));
         contactSearch = Editor("", false);
         contactPicker = new ComboBox();
         Field(controls, "搜索联系人或群名", contactSearch);
@@ -1044,31 +1053,10 @@ internal sealed partial class WorkspaceWindow : Window
         return page;
     }
 
-    private UIElement DiagnosticPage()
-    {
-        var page = Page("诊断", "查看微信连接、Harness 请求和消息回传的运行状态。");
-        diagnosticBox = Editor(String.Join(Environment.NewLine, activity), true, 390);
-        diagnosticBox.IsReadOnly = true;
-        page.Children.Add(Card(Row(Action("运行自检", delegate { Send(Record("type", "diagnostic_check")); }, "AccentAction"),
-            Action("打开日志目录", delegate
-            {
-                try
-                {
-                    string folder = Path.Combine(state, "diagnostics");
-                    Directory.CreateDirectory(folder);
-                    Process.Start("explorer.exe", Quoted(folder));
-                }
-                catch (Exception) { Log("无法打开日志目录。"); }
-            }))));
-        page.Children.Add(Card(Column(Label("运行记录", 16, true), Gap(9), diagnosticBox)));
-        return page;
-    }
-
     private void Log(string text)
     {
         activity.Add(DateTime.Now.ToString("HH:mm:ss") + "  " + text);
         if (activity.Count > 160) activity.RemoveAt(0);
-        if (diagnosticBox != null) { diagnosticBox.Text = String.Join(Environment.NewLine, activity); diagnosticBox.ScrollToEnd(); }
     }
 
     private void Attach()
@@ -1161,6 +1149,7 @@ internal sealed partial class WorkspaceWindow : Window
                     engineStatus = harnessPath.Length > 0 ? "已检测到 Harness" : "尚未检测到";
                     projects.Clear(); projects.AddRange(Items(Value(item, "workspaces")));
                     if (currentPage == "engine") Navigate("engine");
+                    if (currentPage == "diagnostics" && diagnosticTimer == null) Navigate("diagnostics");
                     if (currentPage == "wechat" && !accountCatalogLoaded) ScanWechatAccounts();
                     if (attachPending) Attach();
                     Status();
@@ -1180,7 +1169,29 @@ internal sealed partial class WorkspaceWindow : Window
                     break;
                 case "model_catalog": ApplyModelCatalog(item); break;
                 case "voice_catalog": ApplyVoiceCatalog(item); break;
-                case "uia_check": MessageBox.Show(this, Text(item, "message"), "UIA 自检"); break;
+                case "uia_check":
+                    string detail = Text(item, "detail");
+                    SetDiagnosticHint(detail);
+                    var uiaCheck = diagnosticChecks.FirstOrDefault(row => Text(row, "name") == "UIA 可用");
+                    if (uiaCheck != null) { uiaCheck["ok"] = Value(item, "ok"); uiaCheck["detail"] = detail; RenderDiagnosticChecks(); }
+                    MessageBox.Show(this, detail, "UIA 自检");
+                    break;
+                case "diagnostic_report":
+                    diagnosticChecks = Items(Value(item, "items"));
+                    diagnosticPaths = Items(Value(item, "paths"));
+                    diagnosticRuntime = Text(item, "runtime");
+                    SetDiagnosticHint("自检完成。");
+                    RenderDiagnosticChecks();
+                    break;
+                case "diagnostic_logs":
+                    diagnosticLines = Items(Value(item, "items"));
+                    RenderDiagnosticLogs();
+                    break;
+                case "diagnostics_feedback":
+                    SetDiagnosticHint(Text(item, "message"));
+                    string exported = Text(item, "path");
+                    if (exported.Length > 0) OpenDiagnosticPath(exported, true);
+                    break;
                 case "asr_test": MessageBox.Show(this, Text(item, "message"), "语音识别测试"); break;
                 case "voice_preview":
                     string sample = Text(item, "path");

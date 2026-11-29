@@ -3,7 +3,6 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
-from importlib.metadata import PackageNotFoundError, version
 import json
 import platform
 from pathlib import Path
@@ -12,6 +11,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
@@ -19,9 +19,10 @@ sys.path.insert(0, str(ROOT))
 
 from acp_client import find_harness, harness_home, workspaces
 from conversation import ConversationService, Store, matches_token, settings_at
-from engines import ENGINES, EngineRouter
+from engines import EngineRouter
 from media_features import asr_runtime, sync_voice
 from wechat_accounts import account_directory, discover
+from diagnostics import export_logs, log_entries, run_uia, snapshot
 
 
 def emit(event, **fields):
@@ -206,7 +207,7 @@ def main():
             for field in ('stage', 'status', 'turn', 'state'):
                 if field in fields:
                     record[field] = fields[field]
-            if event in ('log', 'bridge') and 'message' in fields:
+            if event in ('log', 'bridge', 'error', 'tool') and 'message' in fields:
                 record['message'] = fields['message']
             try:
                 with log_lock, (log_dir / ('webrige-' + datetime.now().strftime('%Y-%m-%d') + '.jsonl')).open('a', encoding='utf-8') as log:
@@ -226,6 +227,35 @@ def main():
     worker.start()
     bridge = BridgeSupervisor(service, root, server.server_port)
     discovery_lock = threading.Lock()
+    diagnostic_lock = threading.Lock()
+    started = time.monotonic()
+
+    def diagnostic(request):
+        kind = request['type']
+        if not diagnostic_lock.acquire(blocking=False):
+            emit('diagnostics_feedback', message='诊断正在运行，请稍候。')
+            return
+        try:
+            current = settings_at(settings_path)
+            if kind == 'uia_check':
+                result = run_uia(service.bridge_health, account_directory(current))
+                emit('uia_check', **result)
+                return
+            if kind == 'diagnostic_logs':
+                emit('diagnostic_logs', items=log_entries(root))
+                return
+            report_data = snapshot(ROOT, root, current, service.bridge_health, service.last_heartbeat,
+                                   service.ready, int(time.monotonic() - started), server.server_port)
+            if kind == 'diagnostic_export':
+                target = export_logs(root, report_data, request.get('raw') is True)
+                emit('diagnostics_feedback', message='诊断包已导出。', path=str(target))
+            else:
+                emit('diagnostic_report', **report_data)
+                emit('diagnostic_logs', items=log_entries(root))
+        except (OSError, ValueError, RuntimeError) as error:
+            emit('diagnostics_feedback', message='诊断未完成（' + type(error).__name__ + '）。')
+        finally:
+            diagnostic_lock.release()
 
     def discover_accounts():
         if not discovery_lock.acquire(blocking=False):
@@ -256,29 +286,8 @@ def main():
                     threading.Thread(target=discover_accounts, daemon=True).start()
                 elif kind == 'media_changed':
                     sync_voice(root, settings_at(settings_path))
-                elif kind == 'diagnostic_check':
-                    current = settings_at(settings_path)
-                    try:
-                        bridge_version = version('wechatauto-replica')
-                    except PackageNotFoundError:
-                        bridge_version = '未找到'
-                    engine = ENGINES.get(current.get('engine', 'deepseek'), '未识别')
-                    report('log', stage='diagnostics', status='checked',
-                           message=' · '.join((f'Python {platform.python_version()}', f'WeChat Auto {bridge_version}',
-                                                    engine, '微信桥接运行中' if service.ready else '微信桥接未运行',
-                                                    'UIA 可用' if service.bridge_health.get('uiaReady') and service.bridge_health.get('windowVerified')
-                                                    else 'UIA 未确认')))
-                elif kind == 'uia_check':
-                    health = service.bridge_health
-                    if not service.ready:
-                        message = '请先选定一个已登录的账号并启动微信桥接。'
-                    elif not health.get('windowVerified'):
-                        message = '还未确认所选账号对应的窗口。请打开该账号的微信主窗口。'
-                    elif not health.get('uiaReady'):
-                        message = '已核验账号窗口，但 UIA 控件树尚未就绪。'
-                    else:
-                        message = '已核验所选账号的微信窗口，UIA 控件树可用。'
-                    emit('uia_check', message=message)
+                elif kind in ('diagnostic_check', 'diagnostic_logs', 'diagnostic_export', 'uia_check'):
+                    threading.Thread(target=diagnostic, args=(request,), daemon=True).start()
                 elif kind == 'asr_test':
                     def check_audio(filename):
                         try:

@@ -328,6 +328,7 @@ class ConversationService:
         self.ready = False
         self.bridge_binding = ('', '')
         self.bridge_health = {}
+        self.last_heartbeat = None
         self.harness = None
         self.permission_lock = threading.Lock()
         self.pending_permission = None
@@ -346,6 +347,7 @@ class ConversationService:
         self.bridge_binding = (directory, token)
         self.account = account_wxid(directory)
         self.bridge_health = {}
+        self.last_heartbeat = None
         self.wake.set()
 
     def accepts_bridge(self, settings):
@@ -810,8 +812,12 @@ class ConversationService:
             if not valid:
                 return 409, {'ok': False}
             ready = data.get('listener') is True
+            self.last_heartbeat = time.monotonic()
             health = {'account': account, 'accountDir': directory, 'accountName': clean(data.get('account_nick'), 100),
-                      'windowVerified': data.get('account_ok') is True, 'uiaReady': data.get('uia') is True}
+                      'windowVerified': data.get('account_ok') is True, 'uiaReady': data.get('uia') is True,
+                      'windowState': clean(data.get('window'), 180), 'accountReason': clean(data.get('account_why'), 200),
+                      'ffmpeg': data.get('ffmpeg') is True,
+                      'windowHandle': data.get('window_hwnd') if type(data.get('window_hwnd')) is int else 0}
             if self.ready != ready or health != self.bridge_health:
                 self.ready, self.bridge_health = ready, health
                 self.emit('bridge', ready=self.ready, state='running' if self.ready else 'starting',
@@ -822,6 +828,7 @@ class ConversationService:
             account = clean(data.get('account'), 180)
             if (self.accepts_bridge(settings_at(self.settings_path)) and account == self.account
                     and clean(data.get('account_dir'), 180) == self.bridge_binding[0]
+                    and data.get('source') == 'sessions'
                     and isinstance(data.get('items'), list)):
                 self.emit('contacts', account=account, accountDir=self.bridge_binding[0], items=data['items'][:5000])
             return 200, {'ok': True}

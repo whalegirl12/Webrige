@@ -188,21 +188,20 @@ class WebrigeBridge(BridgeRuntime):
         pass
 
     def contacts_sync_once(self):
-        from contacts_sync import payload
+        from contacts_sync import visible_sessions
 
         while True:
             try:
-                data = payload(self.db, int(time.time() * 1000))
-                data['account_dir'] = self.db.account
-                recent = {item['username']: index for index, item in enumerate(self.db.get_sessions(limit=400) or [])
-                          if item.get('username')}
-                data['items'].sort(key=lambda item: recent.get(item['wxid'], len(recent)))
-                base = self.bot_url.rsplit('/webhook', 1)[0]
-                bridge.LOCAL_HTTP.post(base + '/api/wechat/contacts/sync', json=data, timeout=15,
-                                       headers={'x-bot-token': self.token, 'x-whale-bridge': '1'})
-            except (OSError, RuntimeError, ValueError):
-                pass
-            time.sleep(45)
+                selected = account_directory(settings_at(SETTINGS))
+                items = visible_sessions(self.db, selected)
+                if self.db.account == selected:
+                    data = {'account': self.db.wxid, 'account_dir': selected, 'source': 'sessions', 'items': items}
+                    base = self.bot_url.rsplit('/webhook', 1)[0]
+                    bridge.LOCAL_HTTP.post(base + '/api/wechat/contacts/sync', json=data, timeout=15,
+                                           headers={'x-bot-token': self.token, 'x-whale-bridge': '1'})
+            except Exception as error:
+                print('WEBRIGE: 会话列表读取失败（' + type(error).__name__ + '）', flush=True)
+            time.sleep(15)
 
     def sticker_test_loop(self):
         pass

@@ -98,3 +98,18 @@ def payload(db, at_ms, limit=MAX_CONTACTS, log=None):
     except Exception:
         account = ""
     return {"account": account, "at": int(at_ms), "items": collect(db, limit, log)}
+
+
+def visible_sessions(db, account, limit=MAX_CONTACTS):
+    """Read the selected account's visible chat list, then enrich those IDs."""
+    if db.account != account:
+        raise ValueError("Selected WeChat account changed.")
+    rows = db.get_sessions(limit=limit)
+    if db.account != account:
+        raise ValueError("Selected WeChat account changed during session lookup.")
+    active = list(dict.fromkeys(row["username"] for row in rows
+                               if isinstance(row.get("username"), str) and row["username"]))
+    labels = {item["wxid"]: item for item in collect(db, limit)}
+    if db.account != account:
+        raise ValueError("Selected WeChat account changed during label lookup.")
+    return [labels.get(username) or normalize_item(username) for username in active]

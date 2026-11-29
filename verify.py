@@ -139,9 +139,12 @@ class Verification(unittest.TestCase):
             self.request('/api/bridge/heartbeat', {'account': self.account, 'account_wxid': self.account,
                                                  'listener': True}, token='second-transport')
         self.assertEqual(mismatch.exception.code, 409)
-        self.request('/api/wechat/contacts/sync', {'account': self.account, 'account_dir': self.account,
+        self.request('/api/wechat/contacts/sync', {'account': self.account, 'account_dir': self.account, 'source': 'sessions',
                                                   'items': [{'wxid': 'old-only'}]}, token='second-transport')
         self.request('/api/wechat/contacts/sync', {'account': second, 'account_dir': second_dir,
+                                                  'items': [{'wxid': 'address-book-only'}]}, token='second-transport')
+        self.request('/api/wechat/contacts/sync', {'account': second, 'account_dir': second_dir,
+                                                  'source': 'sessions',
                                                   'items': [{'wxid': 'new-only'}]}, token='second-transport')
         contacts = [item for event, item in self.events if event == 'contacts']
         self.assertEqual(contacts, [{'account': second, 'accountDir': second_dir, 'items': [{'wxid': 'new-only'}]}])
@@ -152,6 +155,44 @@ class Verification(unittest.TestCase):
         self.assertEqual(item['text'], '新账号待发')
         self.request('/api/reminders/ack', {'id': item['id'], 'ok': True}, token='second-transport')
         self.assertEqual(self.request('/api/reminders/due', token='second-transport')['items'], [])
+
+    def test_picker_lists_only_visible_sessions_in_selected_database(self):
+        from unittest.mock import patch
+        from contacts_sync import visible_sessions
+
+        class Database:
+            account = 'wxid_selected_abcd'
+
+            def get_sessions(self, limit):
+                return [{'username': 'newest@chatroom'}, {'username': 'this-account'}, {'username': 'newest@chatroom'}]
+
+        db = Database()
+        address_book = [{'wxid': 'other-account-only'}, {'wxid': 'this-account', 'name': '该账号的联系人'}]
+        with patch('contacts_sync.collect', return_value=address_book):
+            rows = visible_sessions(db, db.account)
+        self.assertEqual([row['wxid'] for row in rows], ['newest@chatroom', 'this-account'])
+        self.assertEqual(rows[1]['name'], '该账号的联系人')
+        with self.assertRaises(ValueError):
+            visible_sessions(db, 'wxid_other_abcd')
+
+    def test_diagnostics_marks_failed_checks_and_redacts_default_export(self):
+        from diagnostics import export_logs, log_entries, run_uia
+
+        folder = self.directory / 'diagnostics'
+        folder.mkdir()
+        secret = '聊天原文与私有昵称'
+        (folder / 'webrige-2026-11-29.jsonl').write_text(json.dumps({
+            'when': '2026-11-29T12:01:00', 'event': 'error', 'stage': 'uia', 'status': 'failed',
+            'message': secret}, ensure_ascii=False), encoding='utf-8')
+        rows = log_entries(self.directory)
+        self.assertTrue(rows[0]['error'])
+        self.assertIn(secret, rows[0]['text'])
+        self.assertFalse(run_uia({'windowVerified': True, 'accountDir': 'other'}, self.account)['ok'])
+        report = {'runtime': 'fixture', 'items': [{'name': 'UIA', 'ok': False, 'detail': secret}], 'paths': []}
+        with ZipFile(export_logs(self.directory, report, False)) as archive:
+            texts = [archive.read(name).decode('utf-8') for name in archive.namelist()]
+        self.assertNotIn(secret, ''.join(texts))
+        self.assertIn('failed', ''.join(texts))
 
     def test_account_discovery_includes_logged_in_profiles_in_different_roots(self):
         from wechat_accounts import discover

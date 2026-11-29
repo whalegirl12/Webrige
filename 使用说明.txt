@@ -1,4 +1,4 @@
-Webrige 0.4.5 · Windows x64
+Webrige 0.4.6 · Windows x64
 
 在「模型与推理」选择当前引擎和工作区。DeepSeek Harness 使用桌面端已有的账号和工具。Codex、豆包和 WorkBody 显示接入状态，当前可用引擎为 DeepSeek Harness。
 
@@ -18,4 +18,4 @@ Webrige 0.4.5 · Windows x64
 
 「语音」包含 DeepSeek、阿里云百炼和自定义转写，还可以按接口地址匹配或跟随当前引擎配置。先保存设置，再用 WAV 测试。语音回复支持 DeepSeek、BreezeBlue、MiniMax 和硅基流动，各服务商可保存自己的模型、音色和 Key。本机可试听已保存的音色。发送实际微信语音时需要匹配虚拟声卡和微信录音快捷键。
 
-在「诊断」运行自检、打开日志目录，查看桥接启动、引擎处理和微信回执。用户设置和日志位于 %LOCALAPPDATA%\Webrige。文件和聊天内容会按所选模型服务商的方式处理。
+在「诊断」查看逐项自检、运行组件、路径及占用。UIA 自检会读取所选账号的窗口控件。可以筛选、复制或导出日志，也可以备份和恢复会话备注。重置会先把完整 Webrige 数据移入备份目录。用户设置和日志位于 %LOCALAPPDATA%\Webrige。
