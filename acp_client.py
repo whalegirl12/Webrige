@@ -342,7 +342,7 @@ class Harness:
         self.client = AcpClient(process, self.stopping, self.on_event, self.permissions)
         try:
             initialized = self.client.call('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
-                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.7'}})
+                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.8'}})
             self.client.inline_images = (initialized.get('agentCapabilities', {}).get('promptCapabilities', {})
                                          .get('image') is True)
             if not self.client.policy_ready.wait(3):

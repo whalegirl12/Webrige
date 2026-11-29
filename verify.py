@@ -525,6 +525,24 @@ class Verification(unittest.TestCase):
             self.assertEqual(catalog['models'], [])
             self.assertIn(label, catalog['message'])
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows app registration')
+    def test_codex_resolves_registered_package_without_path(self):
+        from unittest.mock import patch
+        from codex_client import find_codex
+
+        registered = self.directory / '应用目录'
+        binary = registered / 'app' / 'resources' / 'codex.exe'
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        missing = self.directory / '旧应用目录'
+        result = subprocess.CompletedProcess([], 0, stdout=str(missing) + '\n' + str(registered) + '\n')
+        with patch('codex_client.shutil.which', return_value=None), patch('codex_client._package_executable', ''), \
+                patch('codex_client.subprocess.run', return_value=result) as query:
+            self.assertEqual(find_codex(), str(binary))
+            self.assertEqual(find_codex(), str(binary))
+        self.assertIn('Get-AppxPackage -Name OpenAI.Codex', query.call_args.args[0][-1])
+        self.assertEqual(query.call_count, 1)
+
     def test_codex_routes_the_final_answer_tools_and_interrupt(self):
         from unittest.mock import patch
         from codex_client import Codex

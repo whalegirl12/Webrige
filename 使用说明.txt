@@ -1,4 +1,4 @@
-Webrige 0.4.7 · Windows x64
+Webrige 0.4.8 · Windows x64
 
 在「模型与推理」可选择 DeepSeek Harness 或 Codex，使用桌面端已登录的账号。Codex 默认使用 Webrige 专用工作区，可在高级设置选择其他目录。两种引擎分别保存模型和推理设置。豆包和 WorkBody 的接入点已预留。
 

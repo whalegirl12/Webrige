@@ -14,16 +14,40 @@ from acp_client import AcpError, TurnInterrupted
 from wechat_tools import TOOLS, handle as wechat_tool
 
 
+_package_executable = ''
+
+
+def packaged_codex():
+    global _package_executable
+    if _package_executable and Path(_package_executable).is_file():
+        return _package_executable
+    powershell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    try:
+        scan = subprocess.run(
+            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+             '[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
+             'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | '
+             'Select-Object -ExpandProperty InstallLocation'],
+            capture_output=True, encoding='utf-8-sig', errors='replace', timeout=8,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    for location in scan.stdout.splitlines():
+        if not Path(location.strip()).is_absolute():
+            continue
+        executable = Path(location.strip()) / 'app/resources/codex.exe'
+        if executable.is_file():
+            _package_executable = str(executable)
+            return _package_executable
+    return ''
+
+
 def find_codex(custom=''):
     if isinstance(custom, str) and custom and Path(custom).is_file() and Path(custom).suffix.lower() == '.exe':
         return custom
     if path := shutil.which('codex.exe') or shutil.which('codex'):
         return path
-    applications = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'WindowsApps'
-    candidates = sorted(applications.glob('OpenAI.Codex_*/app/resources/codex.exe'),
-                        key=lambda path: tuple(int(part) for part in path.parents[2].name.split('_')[1].split('.')),
-                        reverse=True)
-    return str(candidates[0]) if candidates else ''
+    return packaged_codex() if os.name == 'nt' else ''
 
 
 class AppServer:
@@ -138,7 +162,7 @@ class Codex:
         self.close()
         self.client = AppServer(executable, workspace, self.stopping)
         try:
-            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.4.7'},
+            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.4.8'},
                                             'capabilities': {'experimentalApi': True}})
             self.client.write(method='initialized', params={})
             account = self.client.call('account/read', {'refreshToken': False})
