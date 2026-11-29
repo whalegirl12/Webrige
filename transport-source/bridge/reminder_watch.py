@@ -174,6 +174,8 @@ class ReminderRunner:
                 uncertain = rich and outcome.handled
                 ok = False if rich else bool(outcome)
                 err = '微信发送结果不确定，禁止自动重发' if uncertain else ("" if ok else "微信发送失败")
+                if rich and item.get('delivery') == 'file':
+                    err = outcome.reason
             except Exception as exc:                      # noqa: BLE001
                 ok = False
                 uncertain = False
@@ -190,9 +192,15 @@ class ReminderRunner:
                 self.failed += 1
             self._ack_safe(item, ok, err, uncertain=uncertain)
             if uncertain:
-                self.log('提醒发送结果不确定（本进程禁止重发正文，等待核对）：', safe_text(text))
+                if item.get('delivery') == 'file':
+                    self.log('附件发送结果不确定，等待核对：', err)
+                else:
+                    self.log('提醒发送结果不确定（本进程禁止重发正文，等待核对）：', safe_text(text))
             elif not ok:
-                self.log("提醒发送失败（服务端会在 5 分钟后重试一次）：", safe_text(text), err)
+                if item.get('delivery') == 'file':
+                    self.log('附件发送失败：', err)
+                else:
+                    self.log("提醒发送失败（服务端会在 5 分钟后重试一次）：", safe_text(text), err)
         return sent, next_at
 
     def _ack_safe(self, item, ok, err, *, uncertain=False):

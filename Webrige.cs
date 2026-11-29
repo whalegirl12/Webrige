@@ -19,7 +19,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Webrige")]
 [assembly: System.Reflection.AssemblyProduct("Webrige")]
-[assembly: System.Reflection.AssemblyVersion("0.4.8.0")]
+[assembly: System.Reflection.AssemblyVersion("0.5.4.0")]
 
 internal static class Program
 {
@@ -292,6 +292,8 @@ internal sealed partial class WorkspaceWindow : Window
             string path = Path.Combine(state, "settings.json");
             if (File.Exists(path))
                 foreach (var pair in json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8))) settings[pair.Key] = pair.Value;
+            if (Text(settings, "engine") == "workbody") settings["engine"] = "workbuddy";
+            else if (Text(settings, "engine") == "qwen") settings["engine"] = "deepseek";
             if (!settings.ContainsKey("routes") && Text(settings, "chatId").Length != 0 && Text(settings, "senderId").Length != 0)
             {
                 string id = Text(settings, "chatId");
@@ -367,7 +369,7 @@ internal sealed partial class WorkspaceWindow : Window
         brand.Margin = new Thickness(5, 0, 0, 34);
         DockPanel.SetDock(brand, Dock.Top);
         sidebar.Children.Add(brand);
-        var version = Label("Webrige  0.4.8", 11, false, "#A7C6BF");
+        var version = Label("Webrige  0.5.4", 11, false, "#A7C6BF");
         version.Margin = new Thickness(10, 0, 0, 0);
         DockPanel.SetDock(version, Dock.Bottom);
         sidebar.Children.Add(version);
@@ -423,6 +425,7 @@ internal sealed partial class WorkspaceWindow : Window
         bridgeValue = engineValue = null;
         if (diagnosticTimer != null) { diagnosticTimer.Stop(); diagnosticTimer = null; }
         bridgeStart = bridgeStop = bridgeRestart = null;
+        refreshEngineWorkspaceChoices = null;
         accountStatus = uiaStatus = null;
         enginePicker = modelPicker = reasoningPicker = null;
         voiceDevicePicker = null;
@@ -501,7 +504,7 @@ internal sealed partial class WorkspaceWindow : Window
             Action("管理桥接", delegate { Navigate("wechat"); }) }) bridgeActions.Children.Add(button);
         var left = Card(Column(Label("微信桥接", 12, true, "#52686B"), Gap(4), bridgeValue, Gap(10),
                                bridgeActions));
-        var right = Card(Column(Label(Text(settings, "engine") == "codex" ? "Codex" : "DeepSeek Harness", 12, true, "#52686B"), Gap(4), engineValue, Gap(10),
+        var right = Card(Column(Label(EngineLabel(Text(settings, "engine")), 12, true, "#52686B"), Gap(4), engineValue, Gap(10),
                                 Action("选择模型与推理", delegate { Navigate("engine"); })));
         Grid.SetColumn(right, 2);
         row.Children.Add(left);
@@ -735,9 +738,18 @@ internal sealed partial class WorkspaceWindow : Window
 
     private Dictionary<string, object> CurrentApprover()
     {
-        var scoped = Value(ApprovalContacts(), SelectedAccountId) as Dictionary<string, object>;
+        var approvals = ApprovalContacts();
+        var scoped = Value(approvals, SelectedAccountId) as Dictionary<string, object>;
+        var legacy = Value(settings, "approvalContact") as Dictionary<string, object>;
         var saved = scoped ?? Value(settings, "approvalContact") as Dictionary<string, object>;
-        return Text(saved, "account") == SelectedAccountId ? saved : null;
+        string id = Text(saved, "id"), owner = Text(settings, "ownerContactId");
+        if (owner.Length == 0 && !settings.ContainsKey("ownerContactId"))
+        {
+            var ids = approvals.Values.Select(item => Text(item as Dictionary<string, object>, "id"))
+                .Concat(new[] { Text(legacy, "id") }).Where(value => value.Length > 0).Distinct().ToArray();
+            if (ids.Length == 1) owner = ids[0];
+        }
+        return id.Length > 0 && id == owner && Text(saved, "account") == SelectedAccountId ? saved : null;
     }
 
     private void FilterApprovers()
@@ -768,23 +780,24 @@ internal sealed partial class WorkspaceWindow : Window
     {
         var saved = CurrentApprover();
         string label = Text(saved, "name", "尚未设置");
-        var card = Column(Label("越权操作的微信确认", 16, true), Gap(5),
-            Label("选你的个人微信号。需要额外权限时，Webrige 会私聊这个账号，回复「是」就能允许这一次。", 12, false, "#52686B"),
-            Gap(10), Label("当前接收人 · " + label, 13, true), Gap(8));
+        var card = Column(Label("主人与微信审批", 16, true), Gap(5),
+            Label("绑定你的个人微信号。主人私聊可在工作区办事，额外权限会在私聊列明范围与编号。", 12, false, "#52686B"),
+            Gap(10), Label("当前主人 · " + label, 13, true), Gap(8));
         approvalSearch = Editor("", false);
         approvalPicker = new ComboBox();
         approvalSearch.TextChanged += delegate { FilterApprovers(); };
         Field(card, "搜索联系人", approvalSearch);
-        Field(card, "授权接收人", approvalPicker);
-        card.Children.Add(Row(Action("保存接收人", delegate
+        Field(card, "主人微信", approvalPicker);
+        card.Children.Add(Row(Action("绑定主人", delegate
         {
             var item = approvalPicker.SelectedItem as ComboBoxItem;
             if (item == null || SelectedAccountId.Length == 0) { Log("请在已选账号下选择一个私聊联系人。"); return; }
             var approvals = ApprovalContacts();
             approvals[SelectedAccountId] = Record("id", item.Tag, "name", item.Content, "account", SelectedAccountId);
             settings["approvalContacts"] = approvals;
+            settings["ownerContactId"] = item.Tag as string;
             if (Save()) Navigate("wechat");
-        }, "AccentAction"), Action("清除接收人", delegate
+        }, "AccentAction"), Action("解除绑定", delegate
         {
             var approvals = ApprovalContacts();
             approvals.Remove(SelectedAccountId);
@@ -869,6 +882,8 @@ internal sealed partial class WorkspaceWindow : Window
         contactSearch.TextChanged += delegate { FilterContacts(); };
         var groupMode = new ComboBox { ItemsSource = new[] { "被 @ 时回复", "收到消息就回复" }, SelectedIndex = 0 };
         Field(controls, "群聊回复方式", groupMode);
+        var newCapability = ChatCapabilityPicker(false);
+        Field(controls, "会话权限", newCapability);
         var action = Action("接入聊天", delegate
         {
             var item = contactPicker.SelectedItem as ComboBoxItem;
@@ -879,6 +894,7 @@ internal sealed partial class WorkspaceWindow : Window
             var rows = Routes();
             rows.RemoveAll(row => Text(row, "id") == id && Text(row, "account", account) == account);
             rows.Add(Record("id", id, "name", ContactName(contact), "account", account, "enabled", true,
+                            "capability", newCapability.SelectedIndex == 1 ? "attachments" : "chat",
                             "mode", id.EndsWith("@chatroom") && groupMode.SelectedIndex == 0 ? "at" : "auto"));
             settings["routes"] = rows;
             if (Save()) { Log("已接入「" + ContactName(contact) + "」。"); Navigate("wechat"); }
@@ -898,7 +914,7 @@ internal sealed partial class WorkspaceWindow : Window
         var patToggle = Toggle("启用微信拍一拍（私聊可自动回拍）", Preference(settings, "patEnabled"));
         patToggle.Click += delegate { settings["patEnabled"] = patToggle.IsChecked == true; Save(); };
         page.Children.Add(Card(Column(Label("附件和微信互动", 16, true), Gap(8),
-            Label("在已接入聊天里发图片或文件，再说怎么处理。成果可以作为附件发回原聊天。", 13, false, "#52686B"),
+            Label("普通会话可聊天和看图，使用隔离的 DeepSeek Harness。开放附件后可处理本会话交来的文件。", 13, false, "#52686B"),
             Gap(8), patToggle, momentsToggle,
             Label("本人账号使用右侧设置的微信授权接收人。发布结果会在微信和诊断页显示。", 12, false, "#52686B"))));
         FilterContacts();
@@ -912,6 +928,7 @@ internal sealed partial class WorkspaceWindow : Window
             string name = Text(captured, "name", "微信会话");
             bool enabled = !Object.Equals(Value(captured, "enabled"), false);
             var mode = Text(captured, "mode") == "at" ? "群聊 · @ 回复" : id.EndsWith("@chatroom") ? "群聊 · 自动回复" : "私聊 · 自动回复";
+            bool isOwner = !id.EndsWith("@chatroom") && id == Text(CurrentApprover(), "id");
             var details = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
             var buttons = Row(Action(enabled ? "暂停" : "恢复", delegate
             {
@@ -925,11 +942,34 @@ internal sealed partial class WorkspaceWindow : Window
                               Action("记录", delegate { historyChat = id; Navigate("history"); }));
             DockPanel.SetDock(buttons, Dock.Right);
             details.Children.Add(buttons);
-            details.Children.Add(Column(Label(name, 14, true), Label(enabled ? mode : "已暂停", 12, false, "#52686B")));
+            var permission = ChatCapabilityPicker(Text(captured, "capability") == "attachments");
+            permission.SelectionChanged += delegate
+            {
+                var all = Routes();
+                var current = all.FirstOrDefault(row => Text(row, "id") == id && Text(row, "account") == SelectedAccountId);
+                if (current == null) return;
+                current["capability"] = permission.SelectedIndex == 1 ? "attachments" : "chat";
+                settings["routes"] = all;
+                Save();
+            };
+            var information = Column(Label(name, 14, true), Label(enabled ? mode : "已暂停", 12, false, "#52686B"), Gap(5));
+            information.Children.Add(isOwner ? (UIElement)Label("主人私聊", 12, true, "#0F665C") : permission);
+            details.Children.Add(information);
             entries.Children.Add(details);
         }
         page.Children.Add(Card(entries));
         return page;
+    }
+
+    private static ComboBox ChatCapabilityPicker(bool attachments)
+    {
+        return new ComboBox
+        {
+            ItemsSource = new[] { "聊天与看图", "处理该会话附件" },
+            SelectedIndex = attachments ? 1 : 0,
+            MaxWidth = 180,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
     }
 
     private UIElement ConversationArea(double height)
@@ -1017,6 +1057,19 @@ internal sealed partial class WorkspaceWindow : Window
         return page;
     }
 
+    private static bool IsDesktopEngine(string engine) { return engine == "doubao" || engine == "workbuddy"; }
+
+    private static string EngineLabel(string engine)
+    {
+        switch (engine)
+        {
+            case "codex": return "Codex";
+            case "doubao": return "豆包 Windows 客户端";
+            case "workbuddy": return "WorkBuddy Windows 客户端";
+            default: return "DeepSeek Harness";
+        }
+    }
+
     private UIElement EnginePage()
     {
         var page = Page("模型与推理", "选择本机引擎、模型、推理程度和工作区。");
@@ -1024,51 +1077,101 @@ internal sealed partial class WorkspaceWindow : Window
         enginePicker = new ComboBox();
         enginePicker.Items.Add(Choice("deepseek", "DeepSeek Harness"));
         enginePicker.Items.Add(Choice("codex", "Codex"));
-        enginePicker.Items.Add(new ComboBoxItem { Content = "豆包 · 接口预留", Tag = "doubao", IsEnabled = false });
-        enginePicker.Items.Add(new ComboBoxItem { Content = "WorkBody · 接口预留", Tag = "workbody", IsEnabled = false });
-        Pick(enginePicker, Text(settings, "engine") == "codex" ? "codex" : "deepseek");
+        enginePicker.Items.Add(Choice("doubao", EngineLabel("doubao")));
+        enginePicker.Items.Add(Choice("workbuddy", EngineLabel("workbuddy")));
+        Pick(enginePicker, Text(settings, "engine", "deepseek"));
         Field(profile, "引擎", enginePicker);
         engineValue = Label(engineStatus, 13, false, "#52686B");
         profile.Children.Add(engineValue);
         profile.Children.Add(Gap(13));
-        modelCatalog = null;
-        AddModelControls(profile);
+        modelCatalogs.TryGetValue(Selected(enginePicker), out modelCatalog);
+        var harnessOptions = Column();
+        AddModelControls(harnessOptions);
         var workspaces = new ComboBox();
+        var workspaceLabel = Label("工作区", 13, true);
         Action fillWorkspaces = delegate
         {
             workspaces.Items.Clear();
-            workspaces.Items.Add(Choice("", EditingCodex ? "Webrige 专用 Codex 工作区" : "跟随 Harness 默认工作区"));
-            string saved = Text(settings, EditingCodex ? "codexWorkspace" : "workspace");
-            if (!EditingCodex)
+            string engine = Selected(enginePicker);
+            workspaces.Items.Add(Choice("", engine == "workbuddy" ? "Webrige 专用 WorkBuddy 工作区"
+                : engine == "doubao" ? "Webrige 专用豆包工作区"
+                : EditingCodex ? "Webrige 专用 Codex 工作区" : "跟随 Harness 默认工作区"));
+            workspaceLabel.Text = EditingDesktopApp ? "附件与成果工作区" : "工作区";
+            string saved = Text(settings, WorkspaceKey);
+            if (!EditingDesktopApp && !EditingCodex)
                 foreach (var project in projects) workspaces.Items.Add(Choice(Text(project, "path"), Text(project, "title"), Text(project, "path")));
             if (saved.Length > 0 && !workspaces.Items.Cast<ComboBoxItem>().Any(item => (string)item.Tag == saved))
                 workspaces.Items.Add(Choice(saved, new DirectoryInfo(saved).Name, saved));
             Pick(workspaces, saved);
         };
         fillWorkspaces();
-        Field(profile, "工作区", workspaces);
+        refreshEngineWorkspaceChoices = delegate
+        {
+            if (EditingDesktopApp || EditingCodex) return;
+            foreach (var project in projects)
+            {
+                string path = Text(project, "path");
+                if (!workspaces.Items.Cast<ComboBoxItem>().Any(item => (string)item.Tag == path))
+                    workspaces.Items.Add(Choice(path, Text(project, "title"), path));
+            }
+        };
+        harnessOptions.Children.Add(workspaceLabel);
+        harnessOptions.Children.Add(Gap(4));
+        var workspaceRow = new DockPanel { LastChildFill = true };
+        var chooseWorkspace = Action("选择目录", delegate
+        {
+            using (var dialog = new Forms.FolderBrowserDialog { ShowNewFolderButton = false, Description = workspaceLabel.Text })
+                if (dialog.ShowDialog() == Forms.DialogResult.OK)
+                {
+                    if (!workspaces.Items.Cast<ComboBoxItem>().Any(item => (string)item.Tag == dialog.SelectedPath))
+                        workspaces.Items.Add(Choice(dialog.SelectedPath, new DirectoryInfo(dialog.SelectedPath).Name, dialog.SelectedPath));
+                    Pick(workspaces, dialog.SelectedPath);
+                }
+        });
+        chooseWorkspace.Margin = new Thickness(8, 0, 0, 0);
+        DockPanel.SetDock(chooseWorkspace, Dock.Right);
+        workspaceRow.Children.Add(chooseWorkspace);
+        workspaceRow.Children.Add(workspaces);
+        harnessOptions.Children.Add(workspaceRow);
+        harnessOptions.Children.Add(Gap(12));
         var mode = new ComboBox { ItemsSource = new[] { "只读查阅", "允许在工作区编辑" }, SelectedIndex = Text(settings, "permission") == "read-only" ? 0 : 1 };
-        Field(profile, "工作区权限", mode);
+        var permissionOptions = Column();
+        Field(permissionOptions, "主人工作区权限", mode);
+        harnessOptions.Children.Add(permissionOptions);
+        profile.Children.Add(harnessOptions);
+        var appHint = Label("", 13, false, "#52686B");
+        profile.Children.Add(appHint);
         var hint = Label("", 12, false, "#0F665C");
         profile.Children.Add(Row(Action("保存", delegate
         {
-            settings[EditingCodex ? "codexWorkspace" : "workspace"] = Selected(workspaces);
             settings["engine"] = Selected(enginePicker);
-            settings["permission"] = mode.SelectedIndex == 1 ? "workspace-write" : "read-only";
+            settings[WorkspaceKey] = Selected(workspaces);
             SaveModelChoice();
+            if (!EditingDesktopApp)
+                settings["permission"] = mode.SelectedIndex == 1 ? "workspace-write" : "read-only";
             if (Save()) hint.Text = "已保存，下次对话时使用。";
         }, "AccentAction"), Action("重新检测本机引擎", delegate { Send(Record("type", "catalog")); })));
         profile.Children.Add(Gap(7));
         profile.Children.Add(hint);
         page.Children.Add(Card(profile));
         var advanced = new Expander { Header = "高级设置", Padding = new Thickness(3) };
+        var advancedCard = Card(advanced);
         var pathLabel = Label("", 12, false, "#52686B");
         Action fillPath = delegate
         {
             string path = EditingCodex ? Text(settings, "codexPath", codexPath) : Text(settings, "harness", harnessPath);
             pathLabel.Text = path.Length > 0 ? path : "尚未检测到所选引擎。";
         };
+        Action updateVisibility = delegate
+        {
+            permissionOptions.Visibility = EditingDesktopApp ? Visibility.Collapsed : Visibility.Visible;
+            advancedCard.Visibility = EditingDesktopApp ? Visibility.Collapsed : Visibility.Visible;
+            appHint.Visibility = EditingDesktopApp ? Visibility.Visible : Visibility.Collapsed;
+            appHint.Text = Selected(enginePicker) == "doubao" ? "对话和文件任务可分别选择豆包模式。工作区用于微信附件和成果，豆包项目在客户端内管理。"
+                : "在主人私聊或本机试聊中使用。这里选择微信附件和成果目录，WorkBuddy 分组在客户端内管理。";
+        };
         fillPath();
+        updateVisibility();
         var values = Column(Gap(10), pathLabel, Gap(10));
         values.Children.Add(Row(Action("选择引擎程序", delegate
         {
@@ -1078,25 +1181,19 @@ internal sealed partial class WorkspaceWindow : Window
                 settings[EditingCodex ? "codexPath" : "harness"] = dialog.FileName;
                 if (Save()) { fillPath(); LoadModels(Selected(modelPicker)); }
             }
-        }), Action("选择其他目录", delegate
-        {
-            using (var dialog = new Forms.FolderBrowserDialog { ShowNewFolderButton = false, Description = "选择本机工作区" })
-                if (dialog.ShowDialog() == Forms.DialogResult.OK)
-                {
-                    settings[EditingCodex ? "codexWorkspace" : "workspace"] = dialog.SelectedPath;
-                    if (Save()) fillWorkspaces();
-                }
         })));
         enginePicker.SelectionChanged += delegate
         {
-            modelCatalog = null;
+            modelCatalogs.TryGetValue(Selected(enginePicker), out modelCatalog);
+            chatModePicker.Items.Clear();
             fillWorkspaces();
             fillPath();
+            updateVisibility();
             FillModels(Text(settings, ModelKey), Text(settings, ReasoningKey));
             LoadModels(Text(settings, ModelKey));
         };
         advanced.Content = values;
-        page.Children.Add(Card(advanced));
+        page.Children.Add(advancedCard);
         return page;
     }
 
@@ -1194,11 +1291,20 @@ internal sealed partial class WorkspaceWindow : Window
                 case "catalog":
                     harnessPath = Text(item, "harness");
                     codexPath = Text(item, "codex");
-                    bool useCodex = Text(settings, "engine") == "codex";
-                    engineStatus = (useCodex ? codexPath : harnessPath).Length > 0
-                        ? (useCodex ? "已检测到 Codex" : "已检测到 Harness") : "尚未检测到";
+                    string engineName = Text(settings, "engine");
+                    bool useCodex = engineName == "codex";
+                    if (IsDesktopEngine(engineName))
+                        engineStatus = Object.Equals(Value(item, engineName), true) ? "已检测到 " + EngineLabel(engineName)
+                            : "尚未检测到 " + EngineLabel(engineName);
+                    else
+                        engineStatus = (useCodex ? codexPath : harnessPath).Length > 0
+                            ? (useCodex ? "已检测到 Codex" : "已检测到 Harness") : "尚未检测到";
                     projects.Clear(); projects.AddRange(Items(Value(item, "workspaces")));
-                    if (currentPage == "engine") Navigate("engine");
+                    if (currentPage == "engine" && modelPicker != null)
+                    {
+                        if (refreshEngineWorkspaceChoices != null) refreshEngineWorkspaceChoices();
+                        LoadModels(Selected(modelPicker));
+                    }
                     if (currentPage == "diagnostics" && diagnosticTimer == null) Navigate("diagnostics");
                     if (currentPage == "wechat" && !accountCatalogLoaded) ScanWechatAccounts();
                     if (attachPending) Attach();

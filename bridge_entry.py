@@ -10,6 +10,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent
+os.environ['WEBRIGE_NATIVE_UIA'] = '1'
 DATA = Path(os.environ['WEBRIGE_BRIDGE_DATA'])
 STATE = Path(os.environ.get('WEBRIGE_STATE') or DATA.parent.parent)
 SETTINGS = Path(os.environ.get('WEBRIGE_SETTINGS') or STATE / 'settings.json')
@@ -26,6 +27,7 @@ import moments
 from pat import looks_like_pat, parse_pat, targets_self
 
 bridge.WEBRIGE_UIA_ONLY = True
+bridge.WEBRIGE_NATIVE_UIA = True
 bridge.WEBRIGE_REQUIRE_WINDOW_OWNERSHIP = True
 
 
@@ -298,6 +300,11 @@ class WebrigeBridge(BridgeRuntime):
                                                attachment_root=str(STATE / 'outbox'), attachment_validate=fingerprint)
                     status = result['status']
                     print('WEBRIGE: 文件发送回执 ' + status, flush=True)
+                    if status == 'unconfirmed':
+                        return SendResult('uncertain', 'file_unconfirmed', True)
+                    if status != 'confirmed':
+                        return SendResult('not_sent', result.get('reason', 'file_not_sent'))
+                    return True
                 else:
                     status = self.publish_moment(identifier, text)
                 if status == 'unconfirmed':

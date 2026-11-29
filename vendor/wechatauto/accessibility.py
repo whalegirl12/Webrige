@@ -193,6 +193,8 @@ class AccessibilityGate:
     @staticmethod
     def _set_screen_reader_flag(enable: bool) -> bool:
         """开/关读屏标志，返回**读回**的实际状态（没开上就警告，别静默）。"""
+        if os.environ.get('WEBRIGE_NATIVE_UIA') == '1':
+            return False
         try:
             ok = _spi_screen_reader(enable)
         except Exception as e:
@@ -532,6 +534,8 @@ class AccessibilityGate:
         校验：版本升级后 gate RVA 会漂移，校验失败即回滚该字节并尝试下一个
         候选；成功则按 DLL 身份记入 _VERIFIED_GATE_RVA（下次优先使用）。
         """
+        if os.environ.get('WEBRIGE_NATIVE_UIA') == '1':
+            return False
         pid = cls._pid_from_hwnd(hwnd)
         if not pid:
             return False

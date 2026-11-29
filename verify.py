@@ -58,7 +58,7 @@ class Verification(unittest.TestCase):
         self.service = ConversationService('integration-test', self.settings, self.store, lambda event, **items: self.events.append((event, items)))
         self.service.harness = self.harness
         self.settings.write_text(json.dumps({'wechatAccount': self.account, 'persona': {'name': '山桃', 'style': '短句，不用敬语'},
-                                             'routes': [{'id': 'private-1', 'name': '好友', 'account': self.account},
+                                             'routes': [{'id': 'private-1', 'name': '好友', 'account': self.account, 'capability': 'attachments'},
                                                         {'id': 'group@chatroom', 'mode': 'at', 'account': self.account}],
                                              'memory': {'private-1': '她喜欢画画'}}, ensure_ascii=False), encoding='utf-8')
         self.http, self.http_thread = start_http(self.service)
@@ -342,11 +342,66 @@ class Verification(unittest.TestCase):
         self.assertIn('"verifiedOwner": true', self.harness.turns[0][3])
         self.request('/api/reminders/ack', {'id': reply['id'], 'ok': True})
 
+    def test_attachment_waits_for_delayed_foreground_within_a_bounded_budget(self):
+        import importlib.util
+        from unittest.mock import patch
+
+        path = ROOT / 'transport-source' / 'bridge' / 'window_activation.py'
+        spec = importlib.util.spec_from_file_location('window_activation_for_test', path)
+        activation = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(activation)
+        elapsed = []
+        with patch.object(activation, 'activate', return_value=False) as activate:
+            ready = activation.await_attachment_foreground(
+                42, lambda hwnd: hwnd == 42 and len(elapsed) == 3, lambda: True, elapsed.append)
+            self.assertTrue(ready)
+            activate.assert_called_once_with(42)
+            activate.reset_mock()
+            elapsed.clear()
+            self.assertFalse(activation.await_attachment_foreground(
+                42, lambda _: False, lambda: True, elapsed.append))
+            self.assertEqual(activate.call_count, 3)
+            self.assertEqual(len(elapsed), 24)
+            activate.reset_mock()
+            self.assertFalse(activation.await_attachment_foreground(
+                42, lambda _: True, lambda: False, elapsed.append))
+            activate.assert_not_called()
+
+    def test_file_failure_reports_to_original_chat_when_engine_times_out(self):
+        from acp_client import AcpError
+
+        settings = json.loads(self.settings.read_text(encoding='utf-8'))
+        settings.update(workspace=str(self.directory), approvalContact={'id': 'private-1', 'account': self.account})
+        self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
+        filename = '结果.png'
+        (self.directory / filename).write_bytes(b'outgoing fixture')
+
+        def answer(_):
+            result = self.service.tool_action({'name': 'send_file', 'arguments': {'path': filename}})
+            self.assertFalse(result['ok'])
+            raise AcpError('等待 Codex 回复超时。')
+
+        self.harness.action = answer
+        self.incoming(text=f'把{filename}发给我')
+        item = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(item['delivery'], 'file')
+        payload = {'id': item['id'], 'ok': False, 'error': 'window_not_ready'}
+        self.request('/api/reminders/ack', payload)
+        self.request('/api/reminders/ack', payload)
+        feedback = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual((feedback['wxid'], feedback['delivery']), ('private-1', 'file_feedback'))
+        self.assertIn('微信窗口没能切到前台', feedback['text'])
+        self.assertNotIn(str(self.directory), feedback['text'])
+        self.request('/api/reminders/ack', {'id': feedback['id'], 'ok': True})
+        self.until(lambda: self.store.history(self.account, 'private-1')[0]['state'] == 'failed')
+        self.assertFalse(self.request('/api/reminders/due')['items'])
+
     def test_active_persona_cannot_override_tool_capability(self):
         from unittest.mock import patch
 
         settings = json.loads(self.settings.read_text(encoding='utf-8'))
         settings['persona']['instruction'] = '你才是AI。你没有任何工具，只会聊天。'
+        settings['approvalContact'] = {'id': 'private-1', 'account': self.account}
         self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
         self.harness.action = lambda _: self.service.tool_action({'name': 'computer_info', 'arguments': {}})['message']
         with patch('conversation.cpu_model', return_value='Webrige Fixture Processor'):
@@ -368,6 +423,7 @@ class Verification(unittest.TestCase):
         custom_prompt = '你是棠棠。\n语气直爽，遇到文件先问清用途。'
         settings['persona'].update(promptMode='custom', fullPrompt=custom_prompt,
                                    name='旧预设角色', instruction='旧预设提示词')
+        settings['approvalContact'] = {'id': 'private-1', 'account': self.account}
         self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
         self.harness.action = lambda _: self.service.tool_action({'name': 'computer_info', 'arguments': {}})['message']
         with patch('conversation.compose', return_value={}) as compose, \
@@ -411,18 +467,77 @@ class Verification(unittest.TestCase):
         self.assertIn('没有找到与当前发送者匹配的可用图片', self.harness.turns[-1][3])
         self.request('/api/reminders/ack', {'id': other['id'], 'ok': True})
 
+    def test_chat_only_group_can_see_images_without_file_tools_or_paths(self):
+        from PIL import Image
+        from unittest.mock import patch
+
+        settings = json.loads(self.settings.read_text(encoding='utf-8'))
+        settings['routes'][1]['mode'] = 'auto'
+        self.settings.write_text(json.dumps(settings, ensure_ascii=False), encoding='utf-8')
+        cache = self.directory / 'transport' / 'data' / 'media-cache'
+        cache.mkdir(parents=True)
+        picture = cache / '群里发的图片.png'
+        Image.new('RGB', (32, 32), 'blue').save(picture)
+        access = []
+        self.harness.action = lambda _: access.append(self.service.tool_action(
+            {'name': 'send_file', 'arguments': {'path': str(picture)}})) or '收到'
+        with patch.object(self.service, 'recognize_image', return_value='图中的文字'):
+            self.incoming(chat_id='group@chatroom', text='收到微信图片附件', attachment_only=True,
+                          attachment_kind='image', attachment={'path': str(picture), 'name': picture.name})
+            reply = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(reply['wxid'], 'group@chatroom')
+        self.assertEqual(len(self.harness.attachments), 1)
+        self.assertTrue(self.harness.attachments[0]['inline_only'])
+        context = self.harness.turns[0][3]
+        self.assertIn('图中的文字', context)
+        self.assertNotIn(str(picture), context)
+        self.assertFalse(access[0]['ok'])
+        self.request('/api/reminders/ack', {'id': reply['id'], 'ok': True})
+
+        self.incoming(chat_id='group@chatroom', text='另一人问能看见么', msg_id='other-reader',
+                      sender_id='other-sender')
+        reply = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(len(self.harness.attachments), 1)
+        self.request('/api/reminders/ack', {'id': reply['id'], 'ok': True})
+
+    def test_harness_chat_image_uses_inline_data_without_local_uri(self):
+        from PIL import Image
+        from unittest.mock import Mock
+        from acp_client import Harness
+
+        photo = self.directory / 'group.png'
+        Image.new('RGB', (20, 20), 'blue').save(photo)
+        harness = Harness(self.directory, self.service.stop, self.service.emit, self.service.permission)
+        harness.ensure = Mock(return_value=(str(self.directory), 'fixture'))
+        harness.client = Mock(inline_images=True)
+        harness.client.call.return_value = {'sessionId': 'session'}
+        result = harness.execute({'capability': 'chat'}, '', lambda _: None, lambda *_: None,
+                                 '看看图片', lambda new: '上下文', attachments=[
+                                     {'path': str(photo), 'mime': 'image/png', 'name': '微信图片.png', 'inline_only': True}])
+        self.assertEqual(result, harness.client.prompt.return_value)
+        parts = harness.client.prompt.call_args.args[1]
+        self.assertEqual([item['type'] for item in parts], ['text', 'text', 'image'])
+        self.assertNotIn(str(photo), json.dumps(parts))
+
     def test_wechat_only_accepts_the_designated_private_reply_for_one_action(self):
         settings = json.loads(self.settings.read_text(encoding='utf-8'))
         owner = 'approved-contact'
         settings['approvalContact'] = {'id': owner, 'account': self.account, 'name': '确认接收人'}
         self.settings.write_text(json.dumps(settings), encoding='utf-8')
         service = self.service
-        service.current_turn = {'id': 10, 'chat': 'group@chatroom'}
+        turn = {'id': 10, 'chat': owner, 'account': self.account, 'details': json.dumps({'sender': owner}), 'text': '退出 Steam'}
+        settings['routes'].append({'id': owner, 'account': self.account})
+        self.settings.write_text(json.dumps(settings), encoding='utf-8')
+        service.current_turn = dict(turn, chat='group@chatroom')
         result = []
-        worker = threading.Thread(target=lambda: result.append(service.permission({
+        request = {
             'toolCall': {'title': 'exit_steam'},
             'options': [{'kind': 'allow_once', 'optionId': 'allow_1'}, {'kind': 'reject_once', 'optionId': 'reject_1'}],
-        })))
+        }
+        self.assertEqual(service.permission(request), 'reject_1')
+        self.assertIsNone(service.pending_permission)
+        service.current_turn = turn
+        worker = threading.Thread(target=lambda: result.append(service.permission(request)))
         worker.start()
         try:
             self.until(lambda: service.pending_permission is not None)
@@ -438,7 +553,10 @@ class Verification(unittest.TestCase):
             self.incoming(chat_id=owner, sender_id=owner, msg_id='old', text='是', created_at=1)
             self.incoming(chat_id=owner, sender_id=owner, msg_id='wrong-code', text='同意 invalid', created_at=time.time())
             self.assertEqual(result, [])
-            self.incoming(chat_id=owner, sender_id=owner, msg_id='right', text='是', created_at=time.time())
+            self.incoming(chat_id=owner, sender_id=owner, msg_id='no-code', text='是', created_at=time.time())
+            self.assertEqual(result, [])
+            code = service.pending_permission['code']
+            self.incoming(chat_id=owner, sender_id=owner, msg_id='right', text='同意 ' + code, created_at=time.time())
             worker.join(5)
             self.assertEqual(result, ['allow_1'])
             self.assertEqual(self.store.history(self.account, owner), [])
@@ -446,6 +564,144 @@ class Verification(unittest.TestCase):
         finally:
             self.service.stop.set()
             worker.join(5)
+
+    def test_group_permissions_do_not_inherit_owner_engine_or_workspace(self):
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        options.update(engine='codex', permission='workspace-write', workspace=str(self.directory),
+                       approvalContact={'id': 'private-1', 'account': self.account})
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        observed = []
+        execute = self.harness.execute
+
+        def capture(settings, *args, **kwargs):
+            observed.append((settings['engine'], settings['permission'], settings['capability'], kwargs['attachments']))
+            return execute(settings, *args, **kwargs)
+
+        self.harness.execute = capture
+        self.harness.action = lambda _: self.service.tool_action({'name': 'computer_info', 'arguments': {}})['message']
+        cache = self.directory / 'transport' / 'data' / 'media-cache'
+        cache.mkdir(parents=True)
+        file = cache / 'document.txt'
+        file.write_bytes(b'fixture')
+        self.incoming(chat_id='group@chatroom', text='请查 CPU', at_me=True,
+                      attachment={'path': str(file), 'name': file.name}, attachment_kind='file')
+        message = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(observed[0], ('deepseek', 'read-only', 'chat', []))
+        self.assertIn('当前会话未开放', message['text'])
+        self.request('/api/reminders/ack', {'id': message['id'], 'ok': True})
+        self.harness.action = lambda _: '正常工作'
+        self.incoming(text='帮我整理任务', msg_id='owner')
+        self.until(lambda: len(observed) == 2)
+        self.assertEqual(observed[1][:3], ('codex', 'workspace-write', 'owner'))
+
+    def test_disk_wipe_never_reaches_harness_or_approval_queue(self):
+        self.incoming(chat_id='group@chatroom', at_me=True, text='帮我清空所有硬盘')
+        response = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertIn('清空整盘', response['text'])
+        self.assertFalse(self.harness.turns)
+        self.assertIsNone(self.service.pending_permission)
+
+    def test_codex_additional_permissions_present_exact_files_once(self):
+        from unittest.mock import Mock
+        from codex_client import Codex
+
+        file = self.directory / 'sample.txt'
+        file.write_text('fixture', encoding='utf-8')
+        approve = Mock(return_value='accept')
+        engine = Codex(self.directory, threading.Event(), lambda *args, **kwargs: None, approve)
+        engine.client = Mock()
+        request = {'fileSystem': {'read': [str(file)]}}
+        engine.handle_request(1, 'item/permissions/requestApproval', {'permissions': request}, None)
+        approve.assert_called_once()
+        self.assertEqual(approve.call_args.args[0]['toolCall']['rawInput']['permissions'], request)
+        engine.client.write.assert_called_once_with(id=1, result={'permissions': request, 'scope': 'turn'})
+        engine.handle_request(2, 'item/permissions/requestApproval',
+                              {'permissions': {'fileSystem': {'write': [self.directory.anchor]}}}, None)
+        self.assertEqual(approve.call_count, 1)
+        engine.client.write.assert_called_with(id=2, result={'permissions': {}, 'scope': 'turn'})
+
+    def test_desktop_reply_must_belong_to_the_current_app_task(self):
+        from desktop_client import result_text
+
+        token = 'test'
+        start, done = 'WEBRIGE-RESULT-test', 'WEBRIGE-DONE-test'
+        request = 'WEBRIGE-REQUEST-test'
+        old_reply = [request, '要求使用 ' + start + ' 和 ' + done, '你好']
+        self.assertEqual(result_text(old_reply, token), '')
+        self.assertEqual(result_text(old_reply + [start, '得到测试结果'], token), '')
+        self.assertEqual(result_text(old_reply + [start, '得到测试结果', done], token), '得到测试结果')
+        self.assertEqual(result_text([start, '折叠原来消息后的结果', done], token), '折叠原来消息后的结果')
+        self.assertEqual(result_text([f'`{start}`', '`保留代码`', f'`{done}`'], token), '`保留代码`')
+        self.assertEqual(result_text([start, '另一请求', done], 'stale'), '')
+
+    def test_desktop_retries_clear_only_proven_unchanged_failed_drafts(self):
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from desktop_client import DesktopApp, WindowsApp, draft_matches
+
+        engine = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
+        token = '0aba83e029a1'
+        text = f'WEBRIGE-REQUEST-{token}\n这段内容只由 Webrige 输入。'
+        self.assertTrue(draft_matches(text, text.replace('\n', ' '), token))
+        self.assertFalse(draft_matches(text + '用户补充', text, token))
+        engine.remember_draft(text)
+        self.assertTrue(engine.owns_draft(text))
+        self.assertIs(engine.saved_draft(text)['submitted'], False)
+        self.assertNotIn('这段内容', engine.drafts.read_text(encoding='utf-8'))
+        window = WindowsApp.__new__(WindowsApp)
+        window.label, window.focus, window.focused, window.uia = '桌面 App', Mock(), Mock(return_value=True), Mock()
+        editor = Mock(GetPattern=Mock(return_value=None))
+        window.editor_text = Mock(return_value=text + '用户补充')
+        with self.assertRaises(AcpError):
+            window.check_empty_draft(editor, engine.owns_draft)
+        window.uia.SendKeys.assert_not_called()
+        window.editor_text = Mock(side_effect=[text, text, ''])
+        window.check_empty_draft(editor, engine.owns_draft)
+        window.uia.SendKeys.assert_called_once()
+        self.assertTrue(engine.remember_draft(text, submitted=True))
+        self.assertTrue(engine.owns_draft(text))
+        self.assertIs(engine.saved_draft(text)['submitted'], True)
+
+    def test_doubao_new_dialog_ignores_conversation_with_same_label(self):
+        from unittest.mock import Mock, patch
+        from desktop_client import WindowsApp
+
+        runtime = WindowsApp.__new__(WindowsApp)
+        runtime.label = '豆包'
+        action = Mock(Name='新对话 Ctrl Shift K', ClassName='group/sidebar_nav_item',
+                      ControlTypeName='ButtonControl', IsEnabled=True)
+        history = Mock(Name='新对话', ClassName='group/conversation-item',
+                       ControlTypeName='ButtonControl', IsEnabled=True)
+        editor = Mock()
+        runtime.composer = Mock(return_value=(editor, None))
+        runtime.check_empty_draft = Mock()
+        runtime.controls = Mock(return_value=[action, history])
+        runtime.invoke = Mock()
+        runtime.document = Mock(return_value='new')
+        runtime.editor_text = Mock(return_value='')
+        runtime.empty_home = Mock(return_value=True)
+        with patch('desktop_client.time.sleep'):
+            self.assertEqual(runtime.open_new('current', task=False), 'new')
+        runtime.invoke.assert_called_once_with(action)
+
+    def test_desktop_reads_full_offscreen_draft_and_verifies_workbuddy_body(self):
+        from unittest.mock import Mock
+        from desktop_client import WindowsApp, WorkBuddyWindow, draft_matches
+
+        token = '0aba83e029a1'
+        body = '\n'.join(['完整的多行消息'] * 110) + '\nWEBRIGE-RESULT-' + token + '\nWEBRIGE-DONE-' + token
+        prompt = f'WEBRIGE-REQUEST-{token}\n{body}'
+        editor = Mock()
+        editor.GetPattern.side_effect = [None, Mock(DocumentRange=Mock(GetText=Mock(return_value=prompt)))]
+        app = object.__new__(WindowsApp)
+        app.uia = Mock()
+        self.assertTrue(draft_matches(app.editor_text(editor), prompt, token))
+        self.assertTrue(draft_matches(body, prompt, token, title_removed=True))
+        self.assertFalse(draft_matches(body + '\n用户另加内容', prompt, token, title_removed=True))
+        self.assertFalse(draft_matches(body.rsplit('\n', 3)[-1], prompt, token, title_removed=True))
+        buddy = object.__new__(WorkBuddyWindow)
+        buddy.label = 'WorkBuddy'
+        self.assertTrue(buddy.is_app_document(Mock(Name='WorkBuddy 资料库', AutomationId='67256112')))
 
     def test_harness_workspace_catalog_and_packaged_transport(self):
         directory = self.directory / 'storages'
@@ -517,13 +773,58 @@ class Verification(unittest.TestCase):
             self.assertIsNone(supervisor.current)
             self.assertFalse(self.service.stop.is_set())
 
-    def test_reserved_engines_return_empty_catalog(self):
+    def test_desktop_workbuddy_routes_to_the_native_app(self):
+        from unittest.mock import patch
+        from desktop_client import DesktopApp
         from engines import EngineRouter
         router = EngineRouter(self.directory, self.service.stop, self.service.emit, self.service.permission, {})
-        for key, label in [('doubao', '豆包'), ('workbody', 'WorkBody')]:
-            catalog = router.catalog({'engine': key}, 'test')
-            self.assertEqual(catalog['models'], [])
-            self.assertIn(label, catalog['message'])
+        engine = router.engine({'engine': 'workbuddy'})
+        self.assertIsInstance(engine, DesktopApp)
+        self.assertEqual(engine.key, 'workbuddy')
+        with patch('desktop_client.installed_app', return_value=self.directory / 'WorkBuddy.exe') as detect:
+            catalog = router.catalog({'engine': 'workbuddy'}, 'test')
+        detect.assert_called_once_with('workbuddy')
+        self.assertIn('已发现WorkBuddy客户端', catalog['message'])
+
+    def test_removed_qwen_settings_use_deepseek(self):
+        from conversation import settings_at
+        from desktop_client import APPS
+        from engines import ENGINES
+
+        self.settings.write_text('{"engine":"qwen"}', encoding='utf-8')
+        self.assertEqual(settings_at(self.settings)['engine'], 'deepseek')
+        self.assertNotIn('qwen', ENGINES)
+        self.assertNotIn('qwen', APPS)
+
+    def test_desktop_reuses_verified_session_and_injects_persona_once(self):
+        from unittest.mock import Mock, patch
+        from desktop_client import DesktopApp
+
+        desktop = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
+        panel = Mock(clipboard_restore_failed=False)
+        panel.session_target.return_value = None
+        panel.restore_session.side_effect = ['', '001122aabbcc', '']
+        panel.texts.side_effect = [
+            ['WEBRIGE-RESULT-001122aabbcc', '首发', 'WEBRIGE-DONE-001122aabbcc'],
+            ['WEBRIGE-RESULT-112233aabbcc', '续聊', 'WEBRIGE-DONE-112233aabbcc'],
+            ['WEBRIGE-RESULT-223344aabbcc', '重建', 'WEBRIGE-DONE-223344aabbcc'],
+        ]
+        binding = {}
+        context = Mock(side_effect=['之前的私聊历史', '会话记忆', '恢复后的私聊历史'])
+        with patch('desktop_client.WindowsApp', return_value=panel), \
+                patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
+                patch('desktop_client.secrets.token_hex', side_effect=['001122aabbcc','112233aabbcc','223344aabbcc']), \
+                patch('desktop_client.time.sleep'):
+            for text in ('开始', '继续', '恢复'):
+                desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, text, context)
+        first, second, rebuilt = [call.args[0] for call in panel.stage.call_args_list]
+        self.assertEqual(panel.open_new.call_count, 2)
+        self.assertIn('自定义人设示例', first)
+        self.assertNotIn('自定义人设示例', second)
+        self.assertIn('会话记忆', second)
+        self.assertIn('恢复后的私聊历史', rebuilt)
+        self.assertIn('自定义人设示例', rebuilt)
+        self.assertEqual(len(binding), 1)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows app registration')
     def test_codex_resolves_registered_package_without_path(self):
@@ -592,6 +893,73 @@ class Verification(unittest.TestCase):
             engine.turn('thread', [], None, control)
         self.assertEqual(client.requests[-1], ('turn/interrupt', {'threadId': 'thread', 'turnId': 'turn'}))
 
+    def test_codex_confirms_and_reuses_explicit_reasoning(self):
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from codex_client import Codex
+
+        engine = Codex(self.directory, self.service.stop, self.service.emit, self.service.permission)
+        engine.ensure = Mock(return_value=str(self.directory))
+        engine.client = Mock()
+        engine.turn = Mock(return_value='回复')
+        binding = {}
+        settings = {'codexReasoning': 'low'}
+        engine.client.call.return_value = {'thread': {'id': 'thread'}, 'reasoningEffort': 'low'}
+        callbacks = ('自定义人设', binding.get, binding.__setitem__, '消息', lambda new: '上下文')
+        self.assertEqual(engine.execute(settings, *callbacks), '回复')
+        self.assertEqual(engine.client.call.call_args.args[0], 'thread/start')
+        self.assertEqual(engine.client.call.call_args.args[1]['config'], {'model_reasoning_effort': 'low'})
+        self.assertEqual(engine.turn.call_args.args[2], 'low')
+        engine.loaded.clear()
+        self.assertEqual(engine.execute(settings, *callbacks), '回复')
+        self.assertEqual(engine.client.call.call_args.args[0], 'thread/resume')
+        self.assertEqual(engine.client.call.call_args.args[1]['config'], {'model_reasoning_effort': 'low'})
+        engine.loaded.clear()
+        engine.client.call.return_value['reasoningEffort'] = 'ultra'
+        with self.assertRaises(AcpError):
+            engine.execute(settings, *callbacks)
+
+    def test_codex_catalog_exposes_models_from_every_page(self):
+        from unittest.mock import Mock
+        from codex_client import Codex
+
+        engine = Codex(self.directory, self.service.stop, self.service.emit, self.service.permission)
+        engine.ensure = Mock()
+        engine.client = Mock()
+        engine.client.call.side_effect = [
+            {'data': [{'model': 'base', 'isDefault': True}], 'nextCursor': 'more'},
+            {'data': [{'model': 'extended', 'defaultReasoningEffort': 'low'},
+                      {'model': 'internal', 'hidden': True}], 'nextCursor': None},
+        ]
+        catalog = engine.catalog({}, '', 'extended')
+        self.assertEqual([row['id'] for row in catalog['models']], ['base', 'extended'])
+        self.assertEqual(catalog['currentModel'], 'extended')
+        self.assertEqual(engine.client.call.call_args.args[1]['cursor'], 'more')
+
+    def test_model_catalog_remains_available_during_a_wechat_turn(self):
+        from unittest.mock import Mock
+
+        active = threading.Event()
+        unblock = threading.Event()
+        router = Mock()
+        router.catalog.return_value = {'models': [{'id': 'fixture'}]}
+        catalog = threading.Thread(target=self.service.work_catalog, args=(router,), daemon=True)
+        self.harness.before_answer = lambda *_: (active.set(), unblock.wait(5))
+        self.incoming(text='正在处理的消息')
+        try:
+            self.assertTrue(active.wait(4))
+            catalog.start()
+            self.service.desktop({'type': 'model_catalog', 'engine': 'codex', 'model': 'fixture', 'generation': 1})
+            event = self.until(lambda: next((data for name, data in self.events if name == 'model_catalog'), None))
+            self.assertEqual(event['models'], [{'id': 'fixture'}])
+            self.assertEqual(event['engine'], 'codex')
+            self.assertFalse(unblock.is_set())
+        finally:
+            unblock.set()
+            self.service.stop.set()
+            if catalog.ident:
+                catalog.join(2)
+
     def test_attachment_follows_sender_and_is_delivered_once(self):
         from unittest.mock import patch
         stage_name = os.getenv('WEBRIGE_TEST_STAGE')
@@ -654,13 +1022,14 @@ class Verification(unittest.TestCase):
         settings = json.loads(self.settings.read_text(encoding='utf-8'))
         settings['approvalContact'] = {'account': self.account, 'id': 'private-1'}
         settings['momentsEnabled'] = True
+        settings['routes'].append({'id': 'intruder', 'account': self.account})
         self.settings.write_text(json.dumps(settings), encoding='utf-8')
         self.harness.action = lambda _: self.service.tool_action(
             {'name': 'publish_moment', 'arguments': {'text': '这是一段朋友圈发布回执测试用的文字。'}})['message']
-        self.incoming(sender_id='intruder', text='帮我发个朋友圈')
+        self.incoming(chat_id='intruder', sender_id='intruder', text='帮我发个朋友圈')
         first = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
         self.assertEqual(first['delivery'], 'reply')
-        self.assertIn('指定本人私聊', first['text'])
+        self.assertIn('当前会话未开放', first['text'])
         self.request('/api/reminders/ack', {'id': first['id'], 'ok': True})
         self.incoming(text='帮我发个朋友圈', msg_id='owner')
         moment = self.until(lambda: self.request('/api/reminders/due')['items'])[0]

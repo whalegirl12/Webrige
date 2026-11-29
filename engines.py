@@ -1,20 +1,25 @@
 """Select a session engine independently of persona, transport and delivery."""
 
+from functools import partial
+
 from acp_client import AcpError, Harness
 from codex_client import Codex
+from desktop_client import APPS, DesktopApp
 
 
 ENGINES = {
     'deepseek': 'DeepSeek Harness',
     'codex': 'Codex',
-    'doubao': '豆包',
-    'workbody': 'WorkBody',
+    'doubao': '豆包 Windows 客户端',
+    'workbuddy': 'WorkBuddy Windows 客户端',
 }
 
 
 class EngineRouter:
     def __init__(self, state, stopping, emit, permissions, tools, factories=None):
-        self.factories = {'deepseek': Harness, 'codex': Codex} if factories is None else factories
+        self.factories = ({'deepseek': Harness, 'codex': Codex,
+                           **{key: partial(DesktopApp, key=key) for key in APPS}}
+                          if factories is None else factories)
         self.arguments = (state, stopping, emit, permissions)
         self.tools = tools
         self.current = None

@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from acp_client import find_harness, harness_home, workspaces
 from codex_client import find_codex
 from conversation import ConversationService, Store, matches_token, settings_at
+from desktop_client import APPS, installed_app
 from engines import EngineRouter
 from media_features import asr_runtime, sync_voice
 from wechat_accounts import account_directory, discover
@@ -193,7 +194,7 @@ def main():
     def catalog():
         current = settings_at(settings_path)
         emit('catalog', harness=find_harness(current.get('harness', '')), codex=find_codex(current.get('codexPath', '')),
-             workspaces=workspaces(harness_home()))
+             workspaces=workspaces(harness_home()), **{key: installed_app(key) is not None for key in APPS})
 
     catalog()
     if args.catalog:
@@ -227,6 +228,11 @@ def main():
     })
     worker = threading.Thread(target=service.work, daemon=True)
     worker.start()
+    catalog_root = root / 'model-catalog'
+    catalog_root.mkdir(exist_ok=True)
+    catalog_router = EngineRouter(catalog_root, service.stop, emit, lambda _: None, None)
+    catalog_worker = threading.Thread(target=service.work_catalog, args=(catalog_router,), daemon=True)
+    catalog_worker.start()
     bridge = BridgeSupervisor(service, root, server.server_port)
     discovery_lock = threading.Lock()
     diagnostic_lock = threading.Lock()
@@ -351,6 +357,7 @@ def main():
         server.server_close()
         http_worker.join()
         worker.join()
+        catalog_worker.join()
         service.harness.close()
         store.close()
 

@@ -2,6 +2,57 @@
 """Bridge runtime mixin: SenderMixin."""
 import engine as G
 
+_WRG_GUI_MUTEX_NAME = 'Local\\webrige_gui'
+
+
+def _wrg_acquire_gui(timeout_ms=15000):
+    """跨进程 GUI 互斥：与内核里的桌面引擎互斥，避免同时抢前台。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        handle = kernel32.CreateMutexW(None, False, _WRG_GUI_MUTEX_NAME)
+        if not handle:
+            return None
+        if kernel32.WaitForSingleObject(handle, int(timeout_ms)) != 0:
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception:
+        return None
+
+
+def _wrg_release_gui(handle):
+    if not handle:
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.ReleaseMutex(handle)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+class _WrgGuiMutex:
+    def __init__(self, timeout_ms=15000):
+        self.timeout_ms = timeout_ms
+        self.handle = None
+
+    def __enter__(self):
+        self.handle = _wrg_acquire_gui(self.timeout_ms)
+        return self
+
+    def __exit__(self, *exc):
+        _wrg_release_gui(self.handle)
+        return False
 # 拍一拍的硬预算（BUGS #127）。拍不到就放弃，绝不能把可能卡住的原生界面调用
 # 塞进全局发送锁：拍一拍曾经在「当前会话里没有可右键的对方消息行」时，
 # 把 send_lock 永久占住，导致所有会话都不再回话。
@@ -1118,7 +1169,7 @@ class SenderMixin:
         display = G.safe_name(chat_display_name)
         if not self.account_send_allowed('发送'):
             return False
-        with self.send_lock, G._SendStateScope(len(text)), logical_operation(len(text)) as operation:
+        with _WrgGuiMutex(15000), self.send_lock, G._SendStateScope(len(text)), logical_operation(len(text)) as operation:
             if not bind_runtime_identity(operation, self, chat_username):
                 return False
             pending = getattr(self, '_text_send_inflight', None)
@@ -1363,7 +1414,7 @@ class SenderMixin:
             return False
         if not self.account_send_allowed('@ 成员'):
             return False
-        with self.send_lock, G._SendStateScope(len(text)), logical_operation(len(text)) as operation:
+        with _WrgGuiMutex(15000), self.send_lock, G._SendStateScope(len(text)), logical_operation(len(text)) as operation:
             if not bind_runtime_identity(operation, self, chat_username):
                 return False
             pending = getattr(self, '_text_send_inflight', None)

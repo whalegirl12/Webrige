@@ -928,7 +928,10 @@ def ensure(prefer_hwnd: int = 0, log=None, max_candidates: int = 6,
             except Exception:
                 pass
 
-    win = pick_window(prefer_hwnd, strict=strict)
+    native_only = os.environ.get('WEBRIGE_NATIVE_UIA') == '1'
+    if native_only and not prefer_hwnd:
+        return {"ok": False, "reason": "no_window"}
+    win = pick_window(prefer_hwnd, strict=strict or native_only)
     if not win:
         say("UIA 自检：没找到微信主窗，请手动打开已登录的微信；不会另启微信进程")
         return {"ok": False, "reason": "no_window"}
@@ -939,7 +942,7 @@ def ensure(prefer_hwnd: int = 0, log=None, max_candidates: int = 6,
         return {"ok": True, "reason": "already", "hwnd": hwnd, "pid": pid,
                 "version": version, "tree": state}
 
-    if not wake:
+    if not wake or native_only:
         # 心跳/巡检只读状态，不能把微信窗口弹出来吓用户；真正发送时再唤醒。
         return {"ok": False, "reason": "asleep", "hwnd": hwnd, "pid": pid,
                 "version": version, "tree": state}

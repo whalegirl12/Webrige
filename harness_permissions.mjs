@@ -8,6 +8,8 @@ export const inject = ['tools']
 
 const READ_ONLY_TOOLS = new Set(['glob', 'grep', 'web_search', 'web_fetch', 'todo_write', 'todo_read',
   'computer_info', 'mcp__webrige_wechat__computer_info', 'ocr', 'mcp__webrige_wechat__ocr'])
+const ATTACHMENT_TOOLS = new Set(['mcp__webrige_wechat__ocr', 'mcp__webrige_wechat__document',
+  'mcp__webrige_wechat__send_file'])
 
 const run = promisify(execFile)
 const steamExit = String.raw`
@@ -69,6 +71,15 @@ function ask() {
 export function apply(ctx, config) {
   const workspace = realpathSync(config.workspace)
   const trusted = config.trusted === true
+  const scope = config.scope || 'owner'
+  if (scope !== 'owner') {
+    // Guards run independently of the approval waterfall and cannot grant
+    // access. A Harness lacking this API must fail initialization.
+    ctx.tools.guard(exec => scope === 'attachments' && ATTACHMENT_TOOLS.has(exec.name)
+      ? undefined : '当前微信会话未开放这项工具。')
+    process.stderr.write('WEBRIGE_PERMISSIONS_READY\n')
+    return
+  }
   if (process.platform === 'win32') {
     ctx.tools.register({
       name: 'exit_steam',

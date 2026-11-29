@@ -50,6 +50,45 @@ def find_codex(custom=''):
     return packaged_codex() if os.name == 'nt' else ''
 
 
+def scoped_file_permissions(profile):
+    """Accept narrow existing Windows files from either app-server schema."""
+    if not isinstance(profile, dict) or set(profile) - {'fileSystem', 'network'}:
+        return {}
+    network = profile.get('network')
+    if network is not None and (not isinstance(network, dict) or network.get('enabled')):
+        return {}
+    fs = profile.get('fileSystem')
+    if not isinstance(fs, dict) or set(fs) - {'read', 'write', 'entries', 'globScanMaxDepth'}:
+        return {}
+    if any(not isinstance(fs.get(key) or [], list) for key in ('read', 'write', 'entries')):
+        return {}
+    targets = [*(fs.get('read') or []), *(fs.get('write') or [])]
+    for entry in fs.get('entries') or []:
+        try:
+            path = entry['path']
+            if path['type'] != 'path' or entry['access'] not in ('read', 'write'):
+                return {}
+            targets.append(path['path'])
+        except (KeyError, TypeError):
+            return {}
+    if not 1 <= len(targets) <= 8:
+        return {}
+    for value in targets:
+        if not isinstance(value, str) or any(mark in value for mark in ('*', '?', '\0')):
+            return {}
+        path = Path(value)
+        try:
+            if (not path.is_absolute() or path.resolve(strict=True) != path or not path.is_file()
+                    or any(getattr(part.lstat(), 'st_file_attributes', 0) & 0x400
+                           for part in (path, *path.parents))
+                    or any(part.casefold() in {'windows', 'windowsapps', 'program files', 'appdata', '.codex', '.git'}
+                           for part in path.parts)):
+                return {}
+        except OSError:
+            return {}
+    return {'fileSystem': fs}
+
+
 class AppServer:
     def __init__(self, executable, workspace, stop):
         self.stop = stop
@@ -162,7 +201,7 @@ class Codex:
         self.close()
         self.client = AppServer(executable, workspace, self.stopping)
         try:
-            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.4.8'},
+            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.4'},
                                             'capabilities': {'experimentalApi': True}})
             self.client.write(method='initialized', params={})
             account = self.client.call('account/read', {'refreshToken': False})
@@ -177,8 +216,20 @@ class Codex:
 
     def catalog(self, settings, system, selected=''):
         self.ensure(settings)
-        data = self.client.call('model/list', {'limit': 100}).get('data', [])
-        rows = [row for row in data if row.get('model') and not row.get('hidden')]
+        rows = {}
+        params = {'limit': 100}
+        seen = set()
+        while True:
+            result = self.client.call('model/list', params)
+            for row in result.get('data', []):
+                if row.get('model') and not row.get('hidden'):
+                    rows[row['model']] = row
+            cursor = result.get('nextCursor')
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+            params = {'limit': 100, 'cursor': cursor}
+        rows = list(rows.values())
         current = next((row for row in rows if row['model'] == selected), None)
         current = current or next((row for row in rows if row.get('isDefault')), rows[0] if rows else {})
         efforts = current.get('supportedReasoningEfforts', [])
@@ -195,19 +246,32 @@ class Codex:
         sandbox = 'read-only' if settings.get('permission') == 'read-only' else 'workspace-write'
         params = {'cwd': workspace, 'model': model, 'developerInstructions': system,
                   'sandbox': sandbox, 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+        if effort:
+            # Persist the setting on the thread as well as overriding the
+            # individual turn. The desktop thread header reads its own config.
+            params['config'] = {'model_reasoning_effort': effort}
         dynamic = [dict(tool, type='function') for tool in TOOLS] if self.tools else []
         stamp = hashlib.sha256(json.dumps([self.key, params, effort, dynamic], ensure_ascii=False,
                                           sort_keys=True).encode()).hexdigest()
         saved = previous(stamp)
         identifier = saved
+        result = None
         if identifier and identifier not in self.loaded:
             try:
-                self.client.call('thread/resume', dict(params, threadId=identifier, excludeTurns=True))
+                result = self.client.call('thread/resume', dict(params, threadId=identifier, excludeTurns=True))
             except AcpError:
                 identifier = None
         if not identifier:
             result = self.client.call('thread/start', dict(params, dynamicTools=dynamic))
             identifier = result['thread']['id']
+        if result is not None:
+            confirmed = result.get('reasoningEffort')
+            if effort and confirmed != effort:
+                raise AcpError('Codex 未确认所选推理档位，请刷新模型与推理。')
+            if confirmed:
+                self.on_event('log', stage='reasoning', status='configured',
+                              message='Codex 推理档位 ' + confirmed)
+        if identifier != saved:
             remember(stamp, identifier)
         self.loaded.add(identifier)
         prompt = [{'type': 'text', 'text': context(new=identifier != saved), 'text_elements': []},
@@ -277,6 +341,7 @@ class Codex:
             raise
 
     def handle_request(self, ident, method, data, control):
+        options = [{'kind': 'allow_once', 'optionId': 'accept'}, {'kind': 'reject_once', 'optionId': 'decline'}]
         if method == 'item/tool/call':
             params = {'name': data.get('tool'), 'arguments': data.get('arguments')}
             result = wechat_tool('tools/call', params, self.tools) if self.tools else {
@@ -287,11 +352,27 @@ class Codex:
             title = 'Codex 执行命令' if method == 'item/commandExecution/requestApproval' else 'Codex 修改文件'
             raw = {'command': data.get('command'), 'workdir': data.get('cwd'), 'path': data.get('grantRoot'),
                    'description': data.get('reason')}
-            options = [{'kind': 'allow_once', 'optionId': 'accept'}, {'kind': 'reject_once', 'optionId': 'decline'}]
-            choice = self.permissions({'options': options, 'toolCall': {'title': title, 'rawInput': raw}})
+            if extra := data.get('additionalPermissions'):
+                raw['permissions'] = scoped_file_permissions(extra)
+                if not raw['permissions']:
+                    self.client.write(id=ident, result={'decision': 'decline'})
+                    return
+            if network := data.get('networkApprovalContext'):
+                raw['destination'] = network.get('host')
+            if raw['path'] and not scoped_file_permissions({'fileSystem': {'write': [raw['path']]}}):
+                self.client.write(id=ident, result={'decision': 'decline'})
+                return
+            # File approvals without an explicit scope cannot be presented
+            # accurately to the owner from this event alone.
+            specified = raw['command'] or raw['path'] or raw.get('destination')
+            choice = self.permissions({'options': options, 'toolCall': {'title': title, 'rawInput': raw}}) if specified else None
             payload = {'decision': 'accept' if choice == 'accept' else 'decline'}
         elif method == 'item/permissions/requestApproval':
-            payload = {'permissions': {}, 'scope': 'turn'}
+            grant = scoped_file_permissions(data.get('permissions'))
+            raw = {'permissions': grant, 'workdir': data.get('cwd'), 'description': data.get('reason')}
+            choice = self.permissions({'options': options, 'toolCall': {
+                'title': 'Codex 访问指定文件', 'rawInput': raw}}) if grant else None
+            payload = {'permissions': scoped_file_permissions(grant) if choice == 'accept' else {}, 'scope': 'turn'}
         else:
             self.client.write(id=ident, error={'code': -32601, 'message': 'Unsupported request'})
             return

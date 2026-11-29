@@ -333,6 +333,8 @@ class WeChatUIA:
 
     def wake(self) -> None:
         """weixin:// 协议唤起/显示窗口（托盘态也能拉起）；失败则拉起 exe。"""
+        if os.environ.get('WEBRIGE_NATIVE_UIA') == '1':
+            return
         try:
             os.startfile("weixin://")
             return
@@ -475,6 +477,9 @@ class WeChatUIA:
         if getattr(self, 'hwnd', None) is not None:
             classes += CHAT_WINDOW_CLASSES + HISTORY_WINDOW_CLASSES
         for h in self._candidate_hwnds():
+            if (os.environ.get('WEBRIGE_NATIVE_UIA') == '1'
+                    and ctypes.windll.user32.IsHungAppWindow(ctypes.c_void_p(h))):
+                continue
             c = self._anchor(h)
             if c is not None and (c.ClassName or "") in classes:
                 if getattr(self, 'hwnd', None) is not None and int(c.NativeWindowHandle) != h:
@@ -639,6 +644,8 @@ class WeChatUIA:
         gate byte 归零导致子控件整片消失的场景）。force=True 时即使当前
         已物化也重新走一遍热写校验。
         """
+        if os.environ.get('WEBRIGE_NATIVE_UIA') == '1':
+            return self._find_main() is not None
         if not force and self._find_main() is not None:
             return True
         scan = {}
@@ -663,6 +670,9 @@ class WeChatUIA:
         """
         timeout = timeout or self.timeout
         w = self._find_main()
+        if os.environ.get('WEBRIGE_NATIVE_UIA') == '1':
+            self._win = w
+            return w is not None
         if w is not None:
             self._win = w
             self._activate(w)

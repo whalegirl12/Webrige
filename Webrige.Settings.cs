@@ -12,16 +12,23 @@ using System.Windows.Media.Imaging;
 internal sealed partial class WorkspaceWindow
 {
     private Button bridgeStart, bridgeStop, bridgeRestart;
-    private ComboBox enginePicker, modelPicker, reasoningPicker, voiceDevicePicker, voiceModelPicker, voiceTonePicker;
+    private ComboBox enginePicker, modelPicker, reasoningPicker, chatModePicker, voiceDevicePicker, voiceModelPicker, voiceTonePicker;
     private TextBlock modelStatus, voiceStatus;
+    private TextBlock modelFieldLabel, reasoningFieldLabel;
+    private StackPanel chatModeOptions;
     private List<Dictionary<string, object>> voiceDevices = new List<Dictionary<string, object>>();
     private List<Dictionary<string, object>> voiceProviders = new List<Dictionary<string, object>>();
+    private readonly Dictionary<string, Dictionary<string, object>> modelCatalogs =
+        new Dictionary<string, Dictionary<string, object>>();
     private Dictionary<string, object> modelCatalog;
     private int modelGeneration;
     private bool fillingModel;
     private bool EditingCodex { get { return Selected(enginePicker) == "codex"; } }
-    private string ModelKey { get { return EditingCodex ? "codexModelChoice" : "modelChoice"; } }
-    private string ReasoningKey { get { return EditingCodex ? "codexReasoning" : "reasoning"; } }
+    private bool EditingDesktopApp { get { return IsDesktopEngine(Selected(enginePicker)); } }
+    private string ModelKey { get { return EditingDesktopApp ? Selected(enginePicker) + "ModelChoice" : EditingCodex ? "codexModelChoice" : "modelChoice"; } }
+    private string ReasoningKey { get { return EditingDesktopApp ? Selected(enginePicker) + "Reasoning" : EditingCodex ? "codexReasoning" : "reasoning"; } }
+    private string WorkspaceKey { get { return EditingDesktopApp ? Selected(enginePicker) + "Workspace" : EditingCodex ? "codexWorkspace" : "workspace"; } }
+    private System.Action refreshEngineWorkspaceChoices;
 
     private void SetBridgeState(string value)
     {
@@ -58,20 +65,33 @@ internal sealed partial class WorkspaceWindow
     {
         modelPicker = new ComboBox();
         reasoningPicker = new ComboBox();
+        chatModePicker = new ComboBox();
+        chatModeOptions = Column();
+        Field(chatModeOptions, "豆包普通对话模式", chatModePicker);
+        panel.Children.Add(chatModeOptions);
         modelStatus = Label("", 12, false, "#52686B");
-        Field(panel, "模型", modelPicker);
-        Field(panel, "推理程度", reasoningPicker);
-        panel.Children.Add(Row(Action("刷新模型与推理", delegate { LoadModels(Selected(modelPicker)); }), modelStatus));
+        modelFieldLabel = Label("模型", 13, true);
+        reasoningFieldLabel = Label("推理程度", 13, true);
+        panel.Children.Add(modelFieldLabel);
+        panel.Children.Add(Gap(4));
+        panel.Children.Add(modelPicker);
+        panel.Children.Add(Gap(12));
+        panel.Children.Add(reasoningFieldLabel);
+        panel.Children.Add(Gap(4));
+        panel.Children.Add(reasoningPicker);
+        panel.Children.Add(Gap(12));
+        panel.Children.Add(Row(Action("刷新模型与推理", delegate { LoadModels(Selected(modelPicker), true); }), modelStatus));
         panel.Children.Add(Gap(14));
         FillModels(Text(settings, ModelKey), Text(settings, ReasoningKey));
         modelPicker.SelectionChanged += delegate { if (!fillingModel) LoadModels(Selected(modelPicker)); };
-        if (modelCatalog == null) LoadModels(Text(settings, ModelKey));
+        LoadModels(Text(settings, ModelKey));
     }
 
-    private void LoadModels(string selected)
+    private void LoadModels(string selected, bool refresh = false)
     {
         if (modelStatus == null) return;
         modelStatus.Text = Send(Record("type", "model_catalog", "model", selected, "engine", Selected(enginePicker),
+                                        "refresh", refresh,
                                         "generation", ++modelGeneration), false)
             ? "正在读取模型列表…" : "可在本地服务启动后刷新。";
     }
@@ -86,6 +106,7 @@ internal sealed partial class WorkspaceWindow
             case "high": return "高";
             case "xhigh": return "很高";
             case "max": return "最高";
+            case "ultra": return "极高";
             default: return original;
         }
     }
@@ -100,7 +121,21 @@ internal sealed partial class WorkspaceWindow
             var efforts = Items(Value(modelCatalog, "reasoning"));
             string defaultName = Text(models.FirstOrDefault(item => Text(item, "id") == Text(modelCatalog, "currentModel")), "name");
             modelPicker.Items.Clear();
-            string source = EditingCodex ? "Codex" : "Harness";
+            bool doubao = Selected(enginePicker) == "doubao";
+            if (modelFieldLabel != null) modelFieldLabel.Text = doubao ? "豆包工作任务模型" : "模型";
+            if (reasoningFieldLabel != null) reasoningFieldLabel.Text = doubao ? "豆包工作推理强度" : "推理程度";
+            if (chatModeOptions != null)
+            {
+                chatModeOptions.Visibility = doubao ? Visibility.Visible : Visibility.Collapsed;
+                if (doubao && chatModePicker.Items.Count == 0)
+                {
+                    chatModePicker.Items.Add(Choice("", "跟随豆包客户端"));
+                    chatModePicker.Items.Add(Choice("快速", "快速"));
+                    chatModePicker.Items.Add(Choice("专家", "专家"));
+                    Pick(chatModePicker, Text(settings, "doubaoChatMode"));
+                }
+            }
+            string source = EditingDesktopApp ? EngineLabel(Selected(enginePicker)).Replace(" Windows 客户端", "") : EditingCodex ? "Codex" : "Harness";
             modelPicker.Items.Add(Choice("", selected.Length == 0 && defaultName.Length > 0 ? source + " 默认 · " + defaultName : "跟随 " + source + " 默认"));
             foreach (var option in models) modelPicker.Items.Add(Choice(Text(option, "id"), Text(option, "name"), Text(option, "description")));
             if (selected.Length > 0 && !models.Any(option => Text(option, "id") == selected))
@@ -108,25 +143,29 @@ internal sealed partial class WorkspaceWindow
             Pick(modelPicker, selected);
             reasoningPicker.Items.Clear();
             string defaultEffort = Text(modelCatalog, "currentReasoning");
-            reasoningPicker.Items.Add(Choice("", defaultEffort.Length > 0 ? "模型默认 · " + EffortName(defaultEffort, defaultEffort) : "跟随模型默认"));
+            reasoningPicker.Items.Add(Choice("", defaultEffort.Length > 0 ? "客户端默认 · " + EffortName(defaultEffort, defaultEffort)
+                : "跟随模型默认"));
             foreach (var option in efforts)
                 reasoningPicker.Items.Add(Choice(Text(option, "id"), EffortName(Text(option, "id"), Text(option, "name")), Text(option, "description")));
-            if (modelCatalog == null && effort.Length > 0) reasoningPicker.Items.Add(Choice(effort, EffortName(effort, effort) + "（已保存）"));
+            if (effort.Length > 0 && !efforts.Any(option => Text(option, "id") == effort))
+                reasoningPicker.Items.Add(Choice(effort, EffortName(effort, effort) + "（等候引擎确认）"));
             Pick(reasoningPicker, effort);
-            reasoningPicker.IsEnabled = efforts.Count > 0;
+            reasoningPicker.IsEnabled = efforts.Count > 0 || effort.Length > 0;
         }
         finally { fillingModel = false; }
     }
 
     private void ApplyModelCatalog(Dictionary<string, object> data)
     {
-        if (!String.Equals(Convert.ToString(Value(data, "generation")), modelGeneration.ToString(), StringComparison.Ordinal)) return;
+        if (!String.Equals(Convert.ToString(Value(data, "generation")), modelGeneration.ToString(), StringComparison.Ordinal)
+            || (Text(data, "engine").Length > 0 && Text(data, "engine") != Selected(enginePicker))) return;
         if (Text(data, "error").Length > 0)
         {
             if (currentPage == "engine" && modelStatus != null) modelStatus.Text = Text(data, "error");
             return;
         }
         modelCatalog = data;
+        modelCatalogs[Selected(enginePicker)] = data;
         if (modelPicker == null || currentPage != "engine") return;
         FillModels(Selected(modelPicker), Selected(reasoningPicker));
         modelStatus.Text = Text(data, "message",
@@ -137,6 +176,8 @@ internal sealed partial class WorkspaceWindow
     {
         settings[ModelKey] = Selected(modelPicker);
         settings[ReasoningKey] = Selected(reasoningPicker);
+        if (Selected(enginePicker) == "doubao")
+            settings["doubaoChatMode"] = Selected(chatModePicker);
     }
 
     private static int BoundedInteger(string text, int fallback, int min, int max)

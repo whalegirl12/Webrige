@@ -140,7 +140,13 @@ class WindowMixin:
             h = int(self.ACCOUNT.get('hwnd') or 0)
             if not h and not getattr(self, 'acct', ''):
                 h = self.find_weixin_hwnd()
-            return bool(h and win32gui.IsWindow(h))
+            if not (h and win32gui.IsWindow(h)):
+                return False
+            if getattr(G, 'WEBRIGE_NATIVE_UIA', False):
+                import ctypes
+
+                return not ctypes.windll.user32.IsHungAppWindow(ctypes.c_void_p(h))
+            return True
         except Exception:
             return False
 
@@ -161,6 +167,8 @@ class WindowMixin:
                     return '没有微信主窗（未登录或已退出）'
             if not win32gui.IsWindow(h):
                 return '主窗句柄失效（微信可能自更新/重启过）'
+            if getattr(G, 'WEBRIGE_NATIVE_UIA', False) and not self.wechat_window_alive():
+                return '微信主窗口无响应'
             if win32gui.IsIconic(h):
                 return '已最小化'
             if not win32gui.IsWindowVisible(h):

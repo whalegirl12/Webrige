@@ -315,7 +315,8 @@ class Harness:
         engine_provider, selected = selected_model(settings.get('modelChoice'))
         model = selected if engine_provider == self.provider else (settings.get('model', '') or 'deepseek-v4-flash')
         mode = 'read-only' if settings.get('permission') == 'read-only' else 'workspace-write'
-        stamp = hashlib.sha256(json.dumps([executable, workspace, system, settings.get('persona'), self.provider, model, mode],
+        scope = settings.get('capability', 'owner')
+        stamp = hashlib.sha256(json.dumps([executable, workspace, system, settings.get('persona'), self.provider, model, mode, scope],
                                          ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
         if self.client and self.signature == stamp and self.client.child.poll() is None:
             return workspace, stamp
@@ -327,13 +328,14 @@ class Harness:
                 {'id': 'sandbox-policy', 'config': {'mode': mode, 'workspaceRoot': workspace}},
                 {'id': 'approval', 'config': {'policy': 'ask'}},
                 {'insert': [{'id': 'webrige-tool-permissions', 'name': guard.as_uri(),
-                             'config': {'workspace': workspace, 'trusted': mode == 'workspace-write'}}]}]
+                             'config': {'workspace': workspace, 'trusted': mode == 'workspace-write', 'scope': scope}}]}]
         patch.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith(
                ('DSH_', 'ELECTRON_', 'NODE_OPTIONS', 'NODE_PATH', 'WEBRIGE_DEEPSEEK'))}
         env.update(DSH_HOME=str(self.home), ELECTRON_RUN_AS_NODE='1', DSH_PERMISSION_MODE=mode)
-        argv = desktop_launcher(executable) + ['--profile', 'webrige']
-        if not (self.home / 'profiles/webrige/package.json').is_file():
+        profile = 'webrige' if scope == 'owner' else 'webrige-restricted'
+        argv = desktop_launcher(executable) + ['--profile', profile]
+        if not (self.home / 'profiles' / profile / 'package.json').is_file():
             argv.extend(['--from-default-profile', 'acp'])
         argv.extend(['--patch', str(patch)])
         process = subprocess.Popen(argv, cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -342,7 +344,7 @@ class Harness:
         self.client = AcpClient(process, self.stopping, self.on_event, self.permissions)
         try:
             initialized = self.client.call('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
-                                                          'clientInfo': {'name': 'Webrige', 'version': '0.4.8'}})
+                                                          'clientInfo': {'name': 'Webrige', 'version': '0.5.4'}})
             self.client.inline_images = (initialized.get('agentCapabilities', {}).get('promptCapabilities', {})
                                          .get('image') is True)
             if not self.client.policy_ready.wait(3):
@@ -365,6 +367,8 @@ class Harness:
                 raise AcpError('当前 Harness 未提供所选的模型或推理程度，请刷新「模型与推理」。')
             updated = self.client.call('session/set_config_option', {'sessionId': session, 'configId': option['id'], 'value': value})
             options = updated.get('configOptions', options)
+            if config_option(options, *names).get('currentValue') != value:
+                raise AcpError('DeepSeek Harness 未确认所选的模型或推理档位。')
         return options
 
     def catalog(self, settings, system, selected=''):
@@ -382,12 +386,13 @@ class Harness:
         finally:
             self.client.call('session/close', {'sessionId': identifier})
 
-    def mcp_servers(self):
-        if not self.tools:
+    def mcp_servers(self, scope='owner'):
+        if not self.tools or scope == 'chat':
             return []
         script = Path(__file__).with_name('wechat_tools.py').resolve(strict=True)
         return [{'name': 'webrige_wechat', 'command': sys.executable, 'args': ['-B', str(script)],
-                 'env': [{'name': key, 'value': value} for key, value in self.tools.items()]}]
+                 'env': [{'name': key, 'value': value}
+                         for key, value in dict(self.tools, WEBRIGE_TOOL_SCOPE=scope).items()]}]
 
     def vision_model(self, settings, system):
         selected_provider, _ = selected_model(settings.get('modelChoice'))
@@ -401,6 +406,7 @@ class Harness:
 
     def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
         workspace, stamp = self.ensure(settings, system)
+        mcp = self.mcp_servers(settings.get('capability', 'owner'))
         model, reasoning = settings.get('modelChoice', ''), settings.get('reasoning', '')
         images = {item['path']: inline_image(Path(item['path']), item['mime'])
                   for item in attachments if item['mime'].startswith('image/')}
@@ -410,7 +416,7 @@ class Harness:
                 if vision := self.vision_model(settings, system):
                     workspace, stamp = self.ensure(dict(settings, modelChoice=vision), system)
                     if self.client.inline_images:
-                        model, reasoning, temporary = vision, '', True
+                        model, temporary = vision, True
                         self.on_event('log', stage='image', status='vision_route',
                                       message='本轮图片交给当前账号可用的视觉模型。')
             except (AcpError, OSError):
@@ -422,19 +428,26 @@ class Harness:
             stamp += ':' + hashlib.sha256(json.dumps([model, reasoning]).encode('utf-8')).hexdigest()
         saved = None if temporary else previous(stamp)
         identifier = saved or ''
+        response = None
         try:
             if identifier and identifier not in self.loaded:
                 try:
-                    self.client.call('session/resume', {'sessionId': identifier, 'cwd': workspace,
-                                                        'mcpServers': self.mcp_servers()})
+                    response = self.client.call('session/resume', {'sessionId': identifier, 'cwd': workspace,
+                                                                   'mcpServers': mcp})
                 except AcpError:
                     if self.stopping.is_set() or self.client.child.poll() is not None:
                         raise
                     identifier = ''
             if not identifier:
-                response = self.client.call('session/new', {'cwd': workspace, 'mcpServers': self.mcp_servers()})
+                response = self.client.call('session/new', {'cwd': workspace, 'mcpServers': mcp})
                 identifier = response['sessionId']
-                self.select_config(identifier, response.get('configOptions', []), model, reasoning)
+            if response is not None:
+                verified = self.select_config(identifier, response.get('configOptions', []), model, reasoning)
+                effective = config_option(verified, 'reasoning_effort', 'thought_level').get('currentValue')
+                if effective:
+                    self.on_event('log', stage='reasoning', status='configured',
+                                  message='DeepSeek Harness 推理档位 ' + effective)
+            if not saved or identifier != saved:
                 if not temporary:
                     remember(stamp, identifier)
             self.loaded.add(identifier)
@@ -443,7 +456,8 @@ class Harness:
             for item in attachments:
                 location = Path(item['path'])
                 mime = item['mime']
-                extra.append({'type': 'resource_link', 'uri': location.as_uri(), 'name': item['name'], 'mimeType': mime})
+                if not item.get('inline_only'):
+                    extra.append({'type': 'resource_link', 'uri': location.as_uri(), 'name': item['name'], 'mimeType': mime})
                 if mime.startswith('image/'):
                     payload = images.get(item['path'])
                     if self.client.inline_images and payload:
@@ -451,7 +465,8 @@ class Harness:
                         image_status.append('已附上原生图片内容，请看图后根据实际内容回复。')
                     elif payload:
                         image_status.append('桥接已经取得图像文件，但当前没有可用的模型图片输入。'
-                                            '如实说明本轮无法看图，不能说图是空白或请用户重复发送。')
+                                            '如果上下文提供了 OCR 结果，可以根据文字回答。'
+                                            '如实说明无法直接看图，不能说图是空白或请用户重复发送。')
                     else:
                         image_status.append('桥接已经取得附件，但未能把此文件转换成模型可读的图像。')
             background = context(new=not saved or identifier != saved)

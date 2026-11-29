@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """不合并输入队列的窗口激活兼容层。"""
 
+import time
+
 
 def activate(hwnd):
     import ctypes
@@ -21,8 +23,57 @@ def activate(hwnd):
     try:
         win32gui.SetForegroundWindow(hwnd)
     except Exception:
-        return False
+        pass
+    if win32gui.GetForegroundWindow() == hwnd:
+        return True
+    # 前台锁不让后台进程抢焦点：临时并接输入队列再激活，这是浏览器类应用的常见做法。
+    try:
+        foreground = win32gui.GetForegroundWindow()
+        current = ctypes.windll.kernel32.GetCurrentThreadId()
+        target = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        attached = False
+        try:
+            if target and target != current:
+                attached = bool(user32.AttachThreadInput(current, target, True))
+            win32gui.BringWindowToTop(hwnd)
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            try:
+                user32.SwitchToThisWindow(hwnd, True)
+            except Exception:
+                pass
+        finally:
+            if attached:
+                user32.AttachThreadInput(current, target, False)
+    except Exception:
+        pass
+    if win32gui.GetForegroundWindow() == hwnd:
+        return True
+    try:
+        win32gui.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
+        win32gui.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002)
+    except Exception:
+        pass
     return win32gui.GetForegroundWindow() == hwnd
+
+
+def await_attachment_foreground(hwnd, foreground, allowed, sleep=time.sleep):
+    """Give the bound window time to restore before any attachment input."""
+    for _ in range(3):
+        if not allowed():
+            return False
+        if foreground(hwnd):
+            return True
+        activate(hwnd)
+        # SetForegroundWindow may fail before ShowWindowAsync has been handled,
+        # or the foreground handle may still name the previously active window.
+        for _ in range(8):
+            sleep(0.1)
+            if foreground(hwnd):
+                return bool(allowed())
+    return False
 
 
 def install():

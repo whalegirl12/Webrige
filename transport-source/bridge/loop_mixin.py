@@ -177,6 +177,10 @@ class LoopMixin:
 
     def explain_uia_failure(self):
         """UIA 拿不到时把原因说清楚（先用 uia_boot 的真判据，再退老的分支分析）。"""
+        if getattr(G, 'WEBRIGE_NATIVE_UIA', False):
+            G.log_throttled('native-uia-unavailable',
+                            '微信原生 UIA 暂不可用，请打开所选账号主窗口并检查诊断。', ttl=60)
+            return
         if G.uia_boot is not None:
             try:
                 r = self.ensure_uia_ready(force=True)
@@ -235,6 +239,8 @@ class LoopMixin:
 
     def warmup(self):
         """启动后预热发送通道，避免第一条回复慢 5~10 秒。"""
+        if getattr(G, 'WEBRIGE_NATIVE_UIA', False):
+            return
         G.time.sleep(3)
         try:
             if not self.selected_window_ready():
@@ -341,6 +347,11 @@ class LoopMixin:
                 uia_now = None
                 if self.foreground_is_moments():
                     uia_now = self.UIA_CACHE.get('u') is not None
+                elif getattr(G, 'WEBRIGE_NATIVE_UIA', False):
+                    if not G.SEND_STATE.get('active'):
+                        self.selected_window_ready()
+                    available = self.wechat_window_alive()
+                    uia_now = bool(available and getattr(self.gui, '_uia', None))
                 elif not resting and G.SEND_STATE.get('active'):
                     G.log('心跳跳过预热（正在发送中）')
                     uia_now = self.UIA_CACHE.get('u') is not None

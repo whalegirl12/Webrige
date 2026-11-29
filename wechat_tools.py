@@ -30,16 +30,20 @@ TOOLS = [
          'fields': {'type': 'object', 'additionalProperties': {'type': 'string'}, 'description': 'PDF 表单的字段名和值'},
      }, 'required': ['path', 'operation'], 'additionalProperties': False}},
 ]
+ATTACHMENT_TOOLS = frozenset({'ocr', 'document', 'send_file'})
 
 
 def handle(method, params, environment=None):
     if method == 'initialize':
-        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.8'},
+        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.5.4'},
                 'capabilities': {'tools': {}}}
     if method == 'ping':
         return {}
     if method == 'tools/list':
-        return {'tools': TOOLS}
+        environment = os.environ if environment is None else environment
+        return {'tools': [tool for tool in TOOLS
+                          if environment.get('WEBRIGE_TOOL_SCOPE', 'owner') == 'owner'
+                          or tool['name'] in ATTACHMENT_TOOLS]}
     if method != 'tools/call':
         raise KeyError(method)
     environment = os.environ if environment is None else environment

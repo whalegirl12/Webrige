@@ -42,6 +42,8 @@ def uia_probe(handle, selected):
     hwnd = int(handle)
     if not hwnd or not win32gui.IsWindow(hwnd):
         return {'ok': False, 'detail': '锁定窗口已经关闭，请打开所选账号的微信主窗口。'}
+    if ctypes.windll.user32.IsHungAppWindow(ctypes.c_void_p(hwnd)):
+        return {'ok': False, 'detail': '微信主窗口无响应。微信恢复后可重新检查原生 UIA。'}
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
     process = psutil.Process(pid)
     owners = {parent.parent for file in process.open_files() for parent in Path(file.path).parents

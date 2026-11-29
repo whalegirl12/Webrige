@@ -87,22 +87,35 @@ class StickerMixin:
             hwnd = int(self.ACCOUNT.get('hwnd') or 0)
             snap = None
             try:
-                desktop = G.WindowsDesktop()
-                if not desktop.foreground(hwnd):
-                    snap = self.snapshot_win_state()
-                    # 4.1.7 的表情包路径只尝试一次激活，并以实际前台窗口为准。
-                    self.force_foreground(hwnd)
+                try:
+                    desktop = G.WindowsDesktop()
                     if not desktop.foreground(hwnd):
-                        G.log_throttled('sticker-window-not-ready',
-                                        '[sticker] stage=foreground result=failed reason=window_not_ready',
-                                        ttl=60)
-                        return G.sticker_result('failed', 'could not bring the WeChat window to the foreground')
-                    G.log_throttled('sticker-foreground', '表情包：微信不在前台，先切过去（发完会把窗口还原）', ttl=120)
-            except Exception:
-                return G.sticker_result('failed', 'foreground safety checks are unavailable')
-            try:
+                        snap = self.snapshot_win_state()
+                        if attachment_root is None:
+                            self.force_foreground(hwnd)
+                            ready = desktop.foreground(hwnd)
+                        else:
+                            from window_activation import await_attachment_foreground
+
+                            def still_bound():
+                                return (gate_open() and self.ACCOUNT.get('verified')
+                                        and int(self.ACCOUNT.get('hwnd') or 0) == hwnd
+                                        and self.sticker_account_evidence_allowed() and self.wechat_window_alive())
+
+                            ready = await_attachment_foreground(hwnd, desktop.foreground, still_bound)
+                        if not ready:
+                            G.log_throttled('sticker-window-not-ready',
+                                            '[sticker] stage=foreground result=failed reason=window_not_ready',
+                                            ttl=60)
+                            return dict(G.sticker_result('failed', 'could not bring the WeChat window to the foreground'),
+                                        reason='window_not_ready')
+                        G.log_throttled('sticker-foreground', '附件：已切到绑定的微信窗口，发送后会还原', ttl=120)
+                except Exception:
+                    return G.sticker_result('failed', 'foreground safety checks are unavailable')
                 with self.gui_lock:
                     current_gui = self.gui
+                    if current_gui is None and getattr(G, 'WEBRIGE_NATIVE_UIA', False) and gate_open():
+                        current_gui = self.gui = self.new_window_driver()
                     if current_gui is None:
                         return G.sticker_result('failed', 'window driver is not ready')
                     if not gate_open():

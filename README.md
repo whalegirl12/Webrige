@@ -1,19 +1,17 @@
 # Webrige
 
-Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息和附件交给本机的 DeepSeek Harness 或 Codex，再把回复和任务成果发回微信。可以自己选人设、调整模型和推理档位，也可以让助理用工具处理文件。
+Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息和附件交给本机的 DeepSeek Harness，再把回复和任务成果发回微信。可以自己选人设、调整模型和推理档位，也可以让助理用工具处理文件。
 
 ## 下载和使用
 
 从 [Releases](https://github.com/Banan1cee/Webrige/releases) 下载 Windows x64 安装程序。
 
-1. 在 DeepSeek Harness 或 Codex 登录，然后在 Webrige 的「模型与推理」选择引擎和工作区。
+1. 打开 DeepSeek Harness，登录并选定工作区。
 2. 在桌面微信登录后打开 Webrige，在「微信桥接」启动桥接并接入要使用的会话。
-3. 在「人设」载入预设。修改职业、外观、性格、背景和说话方式后，点「保存人设」。也可以在「编辑方式」选择「完全自定义提示词」，自己写完整人设。Webrige 会在提示词前加上工具和权限规则。
+3. 在「人设」载入预设。修改职业、外观、性格、背景和说话方式后，点「保存人设」。
 4. 可以从微信发来图片或文档，再说明要如何处理。如果需要回传，在任务里明确说「把修改后的文件发给我」。
 
-初次配置、回复权限、语音和诊断说明见 [使用说明](使用说明.txt)。豆包和 WorkBody 的引擎接入点已预留。
-
-连续消息的等待和按发言人合并参考了 Xiaokun2233 在鲸鱼女孩提交的改动。 [鲸鱼女孩 PR #157](https://github.com/Banan1cee/whale_girl/pull/157)
+初次配置、会话权限、主人审批、语音和诊断说明见 [使用说明](使用说明.txt)。普通会话默认可聊天和看图，仍在只读的隔离引擎中运行。开放会话附件后，可处理该会话提交的文件。主人私聊可使用 DeepSeek Harness、Codex、豆包或 WorkBuddy。桌面客户端任务依赖应用版本暴露的 Windows 无障碍控件。
 
 ## 从源码构建
 
@@ -30,8 +28,8 @@ Webrige 的微信桥接、人设、语音和朋友圈功能复用了鲸鲸 / Wha
 ### 鲸鱼女孩共同作者
 
 - **Banan1cee** 发起鲸鱼女孩，开发语音功能和插件系统，并发起 Webrige。 [GitHub](https://github.com/Banan1cee)
-- **Muzi0336** 参与鲸鱼女孩的内核架构、桌面启动器、自动化构建与测试，推动人设模块化和预设管理。 [GitHub](https://github.com/Muzi0336) · [人设与预设改动](https://github.com/Banan1cee/whale_girl/pull/159)
-- **周政（xmuzhou）** 参与鲸鱼女孩的记忆系统、对话预算和视觉模型接入，并改进微信桥接的异常处理和执行回执。 [GitHub](https://github.com/xmuzhou) · [微信桥接修复](https://github.com/Banan1cee/whale_girl/commit/c548f4d)
+- **MUCI（Muzi0336）** 参与鲸鱼女孩的内核架构、桌面启动器、自动化构建与测试，推动人设模块化和预设管理。 [GitHub](https://github.com/Muzi0336) · [人设与预设改动](https://github.com/Banan1cee/whale_girl/pull/159)
+- **zhengzhou（xmuzhou）** 参与鲸鱼女孩的记忆系统、对话预算和视觉模型接入，并改进微信桥接的异常处理和执行回执。 [GitHub](https://github.com/xmuzhou) · [微信桥接修复](https://github.com/Banan1cee/whale_girl/commit/c548f4d)
 
 也感谢 **lx-1203** 为原项目贡献代码，和 **Xiaokun2233** 为原项目实现群聊连续消息合并。 [原项目社区致谢](https://github.com/Banan1cee/whale_girl/blob/main/website/content/team.json) · [群聊消息合并](https://github.com/Banan1cee/whale_girl/pull/157)
 
