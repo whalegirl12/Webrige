@@ -15,7 +15,8 @@ def definition(name, description, field, detail):
 TOOLS = [
     {'name': 'computer_info', 'description': '读取 Webrige 所在这台 Windows 电脑的实际 CPU 型号。只在用户询问 CPU 或处理器型号时调用。',
      'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
-    definition('send_file', '向当前微信会话发送用户要求的工作区成果附件。', 'path', '当前任务输出目录内的文件路径'),
+    definition('ocr', '用本机 Windows OCR 识别本轮微信图片上的文字。', 'path', '本轮微信图片附件的路径'),
+    definition('send_file', '在用户明确要求时向当前微信会话发回成果或本轮收到的原附件。', 'path', '本轮输出文件或原附件的路径'),
     definition('publish_moment', '按已绑定本人账号的明确指令发表一条微信朋友圈文字。', 'text', '8 至 120 个字的朋友圈正文'),
     {'name': 'document', 'description': '读取当前任务的微信 PDF/PPTX 附件，或在任务输出目录另存修改副本。',
      'inputSchema': {'type': 'object', 'properties': {
@@ -31,7 +32,7 @@ TOOLS = [
 
 def handle(method, params):
     if method == 'initialize':
-        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.3'},
+        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.4.4'},
                 'capabilities': {'tools': {}}}
     if method == 'ping':
         return {}
@@ -41,7 +42,8 @@ def handle(method, params):
         raise KeyError(method)
     request = Request(os.environ['WEBRIGE_TOOL_URL'],
                       data=json.dumps(params, ensure_ascii=False).encode('utf-8'),
-                      headers={'Content-Type': 'application/json', 'x-bot-token': os.environ['WEBRIGE_TOOL_TOKEN']})
+                      headers={'Content-Type': 'application/json', 'x-whale-bridge': '1',
+                               'x-bot-token': os.environ['WEBRIGE_TOOL_TOKEN']})
     try:
         with urlopen(request, timeout=125) as stream:
             reply = json.load(stream)

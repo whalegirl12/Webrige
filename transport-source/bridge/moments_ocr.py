@@ -9,7 +9,7 @@ class MomentsOCRError(RuntimeError):
 
 class MomentsOCR:
     @staticmethod
-    def recognize(image):
+    def recognize(image, *, compact=True):
         from wechatauto.param import WxParam
         if not getattr(WxParam, 'ENABLE_OCR', True):
             return []
@@ -42,7 +42,7 @@ class MomentsOCR:
                     result = await engine.recognize_async(bitmap)
                     lines = []
                     for line in result.lines:
-                        text = ''.join(line.text.split())
+                        text = ''.join(line.text.split()) if compact else line.text.strip()
                         if not text or not line.words:
                             continue
                         # 用整行边界，避免中文被分成单字后只取到第一个字。

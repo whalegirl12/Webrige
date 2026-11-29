@@ -1,4 +1,4 @@
-Webrige 0.4.3
+Webrige 0.4.4
 
 The Windows transport includes code derived from Whale Girl / 鲸鲸 (Copyright (c) 2026 Whale Girl contributors, original author @Banan1cee, https://github.com/Banan1cee/whale_girl).
 

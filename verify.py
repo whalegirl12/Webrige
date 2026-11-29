@@ -153,6 +153,60 @@ class Verification(unittest.TestCase):
         code = '运行命令：\n```powershell\nWrite-Output "OK!"\n```\n然后查看结果。'
         self.assertEqual(wechat_bubbles(code), [code])
 
+    def test_text_receipt_needs_one_matching_new_outgoing_message(self):
+        import importlib.util
+
+        path = ROOT / 'transport-source' / 'bridge' / 'sticker_transport.py'
+        spec = importlib.util.spec_from_file_location('sticker_transport_for_test', path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+
+        class Database:
+            account, wxid = 'local-dir', 'me'
+
+            def get_new_messages(self, username, since_seq, limit):
+                if username != 'chat' or since_seq != 100:
+                    raise ValueError('wrong target')
+                return self.rows
+
+        db = Database()
+        stale = dict(sort_seq=100, sender_username='me', type='文本', content='第一句。')
+        incoming = dict(stale, sort_seq=101, sender_username='contact')
+        exact = dict(stale, sort_seq=102)
+        identity = ('local-dir', 'me')
+        confirm = lambda: transport.confirm_delivery(db, 'chat', 100, identity, lambda: True, timeout=0, text='第一句。')
+        db.rows = [stale, incoming]
+        self.assertEqual(confirm()['status'], 'unconfirmed')
+        db.rows.append(exact)
+        self.assertEqual(confirm()['status'], 'confirmed')
+        db.rows.append(dict(exact, sort_seq=103))
+        self.assertEqual(confirm()['status'], 'unconfirmed')
+
+    def test_bound_owner_can_send_explicit_workspace_file_without_mcp_approval(self):
+        from unittest.mock import patch
+        from wechat_tools import handle
+
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        options.update(workspace=str(self.directory), approvalContact={'id': 'private-1', 'account': self.account})
+        self.settings.write_text(json.dumps(options, ensure_ascii=False), encoding='utf-8')
+        filename = '测试回传.txt'
+        (self.directory / filename).write_text('fixture', encoding='utf-8')
+        self.harness.action = lambda _: handle('tools/call', {
+            'name': 'send_file', 'arguments': {'path': filename}})['content'][0]['text']
+        variables = {'WEBRIGE_TOOL_URL': f'http://127.0.0.1:{self.http.server_port}/api/webrige/tool',
+                     'WEBRIGE_TOOL_TOKEN': 'integration-test'}
+        with patch.dict(os.environ, variables):
+            self.incoming(text='把测试回传.txt 发给我')
+            sent = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+            self.assertEqual(sent['delivery'], 'file')
+            self.assertEqual(sent['wxid'], 'private-1')
+            self.assertEqual(Path(sent['text']).read_text(encoding='utf-8'), 'fixture')
+            self.request('/api/reminders/ack', {'id': sent['id'], 'ok': True})
+            reply = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertIn('微信已确认发出', reply['text'])
+        self.assertIn('"verifiedOwner": true', self.harness.turns[0][3])
+        self.request('/api/reminders/ack', {'id': reply['id'], 'ok': True})
+
     def test_active_persona_cannot_override_tool_capability(self):
         from unittest.mock import patch
 

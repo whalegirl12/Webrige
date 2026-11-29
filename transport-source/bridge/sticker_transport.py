@@ -265,7 +265,7 @@ def _outgoing(db, message, own_username):
 
 
 def confirm_delivery(db, username, baseline, identity, gate, timeout=5.0,
-                     clock=time.monotonic, sleep=time.sleep, marker=None, strict=False):
+                     clock=time.monotonic, sleep=time.sleep, marker=None, strict=False, text=None):
     deadline = clock() + timeout
     while True:
         if not gate():
@@ -276,6 +276,14 @@ def confirm_delivery(db, username, baseline, identity, gate, timeout=5.0,
             messages = db.get_new_messages(username, since_seq=baseline, limit=30)
             fresh = [m for m in messages if int(m.get('sort_seq') or 0) > baseline
                      and _outgoing(db, m, identity[1])]
+            if text is not None:
+                exact = [m for m in fresh if (m.get('type') == '文本' or m.get('local_type') == 1)
+                         and str(m.get('content') or '').strip() == text.strip()]
+                if len(exact) == 1:
+                    return result('confirmed')
+                if len(exact) > 1:
+                    return result('unconfirmed', 'multiple identical outgoing texts')
+                fresh = []
             # 现场问题：把 gif 粘进输入框后，微信有时发成「文件卡片」而不是「图片/表情」，
             # 老逻辑只认 MEDIA_TYPES，于是明明发出去了还报「未确认」。
             # 现在先用 md5 / 文件名认领，认不到再看类型。

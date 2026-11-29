@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 
 export const name = 'webrige-tool-permissions'
 export const inject = ['tools']
 
 const READ_ONLY_TOOLS = new Set(['glob', 'grep', 'web_search', 'web_fetch', 'todo_write', 'todo_read',
-  'computer_info', 'mcp__webrige_wechat__computer_info'])
+  'computer_info', 'mcp__webrige_wechat__computer_info', 'ocr', 'mcp__webrige_wechat__ocr'])
 
 const run = promisify(execFile)
 const steamExit = String.raw`
@@ -50,8 +50,9 @@ function localRead(workspace, value) {
   try {
     const file = realpathSync(resolve(workspace, value))
     const location = relative(workspace, file)
-    const sensitive = /(?:^\.env(?:\.|$)|credential|secret|^config\.json$|\.(?:pem|pfx|key)$)/i
-    return location && location !== '..' && !location.startsWith('..' + sep) && !isAbsolute(location) && !sensitive.test(basename(file))
+    const sensitive = /(?:^\.env(?:\.|$)|credential|secret|^\.git$|^config\.json$|\.(?:pem|pfx|key)$)/i
+    return location && location !== '..' && !location.startsWith('..' + sep) && !isAbsolute(location)
+      && !location.split(sep).some(part => sensitive.test(part))
   } catch {
     return false
   }
@@ -83,9 +84,12 @@ export function apply(ctx, config) {
   }
   ctx.on('tools/pre-execute', (exec, next) => {
     if (exec.name === 'exit_steam') return ask()
+    if (exec.name === 'document' || exec.name === 'mcp__webrige_wechat__document') return next()
+    if (exec.name === 'send_file' || exec.name === 'mcp__webrige_wechat__send_file') return next()
     if (trusted) return next()
     if (exec.name === 'read' || exec.name === 'read_image') {
-      return localRead(workspace, exec.arguments?.file_path) ? next() : ask()
+      const args = exec.arguments
+      return localRead(workspace, args?.file_path ?? args?.path) ? next() : ask()
     }
     if (READ_ONLY_TOOLS.has(exec.name)) return next()
     return ask()

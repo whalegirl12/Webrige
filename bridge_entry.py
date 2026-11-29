@@ -230,6 +230,7 @@ class WebrigeBridge(BridgeRuntime):
         from reminder_watch import ReminderRunner, _owned_reminder_send
         from runtime_kernel_api import KernelApi
         from send_attempt import SendResult
+        from sticker_transport import confirm_delivery, db_identity, watermark
 
         api = self.delivery_api = KernelApi(bridge.LOCAL_HTTP, self.bot_url.rsplit('/webhook', 1)[0], self.token)
 
@@ -256,12 +257,30 @@ class WebrigeBridge(BridgeRuntime):
                     result = self.send_sticker(text, name, target, job_id=identifier,
                                                attachment_root=str(STATE / 'outbox'), attachment_validate=fingerprint)
                     status = result['status']
+                    print('WEBRIGE: 文件发送回执 ' + status, flush=True)
                 else:
                     status = self.publish_moment(identifier, text)
                 if status == 'unconfirmed':
                     return SendResult('uncertain', 'wechat_action_unconfirmed', True)
                 return status == 'confirmed'
-            return _owned_reminder_send(self.send_text, (text, name, target), target, text)
+            if not self.media_allowed(identifier):
+                return False
+            db = self.db
+            baseline = None
+            try:
+                identity = db_identity(db)
+                baseline = watermark(db, target)
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                pass
+            outcome = _owned_reminder_send(self.send_text, (text, name, target), target, text)
+            if baseline is not None and isinstance(outcome, SendResult) and outcome.may_have_sent:
+                with self.send_lock:
+                    proof = confirm_delivery(db, target, baseline, identity,
+                                             lambda: self.db is db and self.media_allowed(identifier),
+                                             timeout=4.0, text=text)
+                if proof['status'] == 'confirmed':
+                    return True
+            return outcome
 
         def ack(item, ok, error, *, uncertain=False):
             return api.post('/api/reminders/ack', json={'id': item['id'], 'ok': ok, 'uncertain': uncertain, 'error': error})
