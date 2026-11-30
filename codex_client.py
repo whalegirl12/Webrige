@@ -201,7 +201,7 @@ class Codex:
         self.close()
         self.client = AppServer(executable, workspace, self.stopping)
         try:
-            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.4'},
+            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.5'},
                                             'capabilities': {'experimentalApi': True}})
             self.client.write(method='initialized', params={})
             account = self.client.call('account/read', {'refreshToken': False})
