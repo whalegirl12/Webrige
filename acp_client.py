@@ -61,26 +61,66 @@ def number(value):
 
 def desktop_launcher(executable):
     executable = Path(executable).resolve(strict=True)
+    if not executable.is_file():
+        raise ValueError('请选择引擎程序文件。')
     resources = executable.parent / 'resources'
-    if executable.name.casefold() != 'deepseek harness.exe' or not (resources / 'app.asar').is_file():
-        raise ValueError('请选择 DeepSeek Harness.exe。')
-    cli = resources / 'app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
+    name = executable.name.casefold()
+    if name == 'deepseek harness.exe' and (resources / 'app.asar').is_file():
+        cli = resources / 'app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
+    elif name == 'dsh desktop.exe':
+        cli = resources / 'app/lib/desktop-cli.js'
+        if not cli.is_file() or not (resources / 'app/node_modules/@deepseek-ai/dsh/lib/bin.js').is_file():
+            raise ValueError('DSH Desktop 缺少随附的 Harness 命令行组件。')
+    else:
+        raise ValueError('请选择受支持的 DeepSeek Harness.exe 或 DSH Desktop.exe。')
     return [str(executable), '--expose-internals', str(cli)]
+
+
+def dsh_desktop_shortcuts():
+    if os.name != 'nt':
+        return []
+    try:
+        import pythoncom
+        from win32com.shell import shell, shellcon
+    except ImportError:
+        return []
+    targets = []
+    pythoncom.CoInitialize()
+    try:
+        for folder in (shellcon.CSIDL_PROGRAMS, shellcon.CSIDL_COMMON_PROGRAMS):
+            try:
+                shortcut = Path(shell.SHGetFolderPath(0, folder, None, 0)) / 'DSH Desktop.lnk'
+                if not shortcut.is_file():
+                    continue
+                link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                                  shell.IID_IShellLink)
+                link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(shortcut))
+                target, _ = link.GetPath(0)
+                if target and Path(target).is_absolute() and Path(target).name.casefold() == 'dsh desktop.exe':
+                    targets.append(target)
+            except (OSError, pythoncom.com_error):
+                continue
+    finally:
+        pythoncom.CoUninitialize()
+    return targets
 
 
 def find_harness(custom=''):
     local = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local')
+    program_files = Path(os.environ.get('ProgramFiles', 'C:/Program Files'))
     candidates = [custom, local / 'Programs/DeepSeek Harness/DeepSeek Harness.exe',
-                  Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'DeepSeek Harness/DeepSeek Harness.exe']
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            if Path(candidate).is_file():
-                return str(candidate)
-        except OSError:
-            continue
-    return ''
+                  program_files / 'DeepSeek Harness/DeepSeek Harness.exe',
+                  local / 'Programs/DSH Desktop/DSH Desktop.exe', program_files / 'DSH Desktop/DSH Desktop.exe']
+
+    def first_usable(paths):
+        for candidate in filter(None, paths):
+            try:
+                return desktop_launcher(candidate)[0]
+            except (OSError, TypeError, ValueError):
+                continue
+        return ''
+
+    return first_usable(candidates) or first_usable(dsh_desktop_shortcuts())
 
 
 def harness_home():
@@ -310,7 +350,7 @@ class Harness:
     def ensure(self, settings, system):
         executable = find_harness(settings.get('harness', ''))
         if not executable:
-            raise AcpError('未找到 DeepSeek Harness。可在「引擎」里选择安装位置。')
+            raise AcpError('未找到可用的 DeepSeek Harness 或 DSH Desktop。可在「模型与推理 → 高级设置」选择引擎程序。')
         workspace = self.workspace(settings)
         engine_provider, selected = selected_model(settings.get('modelChoice'))
         model = selected if engine_provider == self.provider else (settings.get('model', '') or 'deepseek-v4-flash')

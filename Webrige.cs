@@ -1175,7 +1175,7 @@ internal sealed partial class WorkspaceWindow : Window
         var values = Column(Gap(10), pathLabel, Gap(10));
         values.Children.Add(Row(Action("选择引擎程序", delegate
         {
-            var dialog = new Microsoft.Win32.OpenFileDialog { Filter = EditingCodex ? "Codex|codex.exe" : "DeepSeek Harness|DeepSeek Harness.exe", CheckFileExists = true };
+            var dialog = new Microsoft.Win32.OpenFileDialog { Filter = EditingCodex ? "Codex|codex.exe" : "DeepSeek Harness / DSH Desktop|DeepSeek Harness.exe;DSH Desktop.exe", CheckFileExists = true };
             if (dialog.ShowDialog(this) == true)
             {
                 settings[EditingCodex ? "codexPath" : "harness"] = dialog.FileName;
