@@ -143,8 +143,9 @@ internal sealed partial class WorkspaceWindow
             Pick(modelPicker, selected);
             reasoningPicker.Items.Clear();
             string defaultEffort = Text(modelCatalog, "currentReasoning");
-            reasoningPicker.Items.Add(Choice("", defaultEffort.Length > 0 ? "客户端默认 · " + EffortName(defaultEffort, defaultEffort)
-                : "跟随模型默认"));
+            string defaultReasoningLabel = EditingCodex ? "默认 · 低" : defaultEffort.Length > 0
+                ? "客户端默认 · " + EffortName(defaultEffort, defaultEffort) : "跟随模型默认";
+            reasoningPicker.Items.Add(Choice("", defaultReasoningLabel));
             foreach (var option in efforts)
                 reasoningPicker.Items.Add(Choice(Text(option, "id"), EffortName(Text(option, "id"), Text(option, "name")), Text(option, "description")));
             if (effort.Length > 0 && !efforts.Any(option => Text(option, "id") == effort))

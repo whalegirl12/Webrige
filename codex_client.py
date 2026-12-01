@@ -16,6 +16,7 @@ from wechat_tools import ATTACHMENT_TOOLS, TOOLS, handle as wechat_tool
 
 
 _package_executable = ''
+DEFAULT_REASONING = 'low'
 RESTRICTED_PROFILE = 'webrige_restricted'
 RESTRICTED_FEATURES = (
     'apps', 'code_mode', 'code_mode_host', 'computer_use', 'hooks', 'memories', 'multi_agent',
@@ -317,6 +318,10 @@ class Codex:
             profile.extend(['persistent', scope])
         stamp = hashlib.sha256(json.dumps(profile, ensure_ascii=False,
                                           sort_keys=True).encode()).hexdigest()
+        # Keep the existing session signature when applying the default to an
+        # unset preference so existing threads can resume at the new effort.
+        effort = effort or DEFAULT_REASONING
+        params.setdefault('config', {'model_reasoning_effort': effort})
         saved = previous(stamp)
         identifier = saved
         result = None
@@ -338,11 +343,10 @@ class Codex:
                 self.close()
                 raise AcpError('Codex 未确认本轮会话的只读权限，未提交任务。')
             confirmed = result.get('reasoningEffort')
-            if effort and confirmed != effort:
-                raise AcpError('Codex 未确认所选推理档位，请刷新模型与推理。')
-            if confirmed:
-                self.on_event('log', stage='reasoning', status='configured',
-                              message='Codex 推理档位 ' + confirmed)
+            if confirmed != effort:
+                raise AcpError('Codex 未确认所选推理档位，请在「模型与推理」查看该模型支持的档位。')
+            self.on_event('log', stage='reasoning', status='configured',
+                          message='Codex 推理档位 ' + confirmed)
         if identifier != saved:
             remember(stamp, identifier)
         self.loaded.add(identifier)

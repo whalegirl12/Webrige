@@ -813,7 +813,8 @@ class Verification(unittest.TestCase):
         engine.ensure = Mock(return_value=str(self.directory / 'scoped-chat'))
         engine.client, engine.turn = Mock(), Mock(return_value='完成')
         reply = {'thread': {'id': 'fresh'}, 'activePermissionProfile': {'id': RESTRICTED_PROFILE},
-                 'approvalPolicy': 'never', 'sandbox': {'type': 'readOnly', 'networkAccess': False}}
+                 'approvalPolicy': 'never', 'sandbox': {'type': 'readOnly', 'networkAccess': False},
+                 'reasoningEffort': 'low'}
         engine.client.call.return_value = reply
         for scope, allowed in (('chat', set()), ('attachments', ATTACHMENT_TOOLS)):
             with self.subTest(scope=scope):
@@ -824,6 +825,8 @@ class Verification(unittest.TestCase):
                 self.assertFalse(params.get('ephemeral', False))
                 self.assertEqual(params['permissions'], RESTRICTED_PROFILE)
                 self.assertEqual(params['approvalPolicy'], 'never')
+                self.assertEqual(params['config'], {'model_reasoning_effort': 'low'})
+                self.assertEqual(engine.turn.call_args.args[2], 'low')
                 self.assertEqual({tool['name'] for tool in params['dynamicTools']}, allowed)
         engine.turn.reset_mock()
         engine.client.call.return_value = dict(reply, approvalPolicy='on-request')
@@ -1173,21 +1176,51 @@ class Verification(unittest.TestCase):
         engine.client = Mock()
         engine.turn = Mock(return_value='回复')
         binding = {}
-        settings = {'codexReasoning': 'low'}
-        engine.client.call.return_value = {'thread': {'id': 'thread'}, 'reasoningEffort': 'low'}
+        settings = {'codexReasoning': 'medium'}
+        engine.client.call.return_value = {'thread': {'id': 'thread'}, 'reasoningEffort': 'medium'}
         callbacks = ('自定义人设', binding.get, binding.__setitem__, '消息', lambda new: '上下文')
         self.assertEqual(engine.execute(settings, *callbacks), '回复')
         self.assertEqual(engine.client.call.call_args.args[0], 'thread/start')
-        self.assertEqual(engine.client.call.call_args.args[1]['config'], {'model_reasoning_effort': 'low'})
-        self.assertEqual(engine.turn.call_args.args[2], 'low')
+        self.assertEqual(engine.client.call.call_args.args[1]['config'], {'model_reasoning_effort': 'medium'})
+        self.assertEqual(engine.turn.call_args.args[2], 'medium')
         engine.loaded.clear()
         self.assertEqual(engine.execute(settings, *callbacks), '回复')
         self.assertEqual(engine.client.call.call_args.args[0], 'thread/resume')
-        self.assertEqual(engine.client.call.call_args.args[1]['config'], {'model_reasoning_effort': 'low'})
+        self.assertEqual(engine.client.call.call_args.args[1]['config'], {'model_reasoning_effort': 'medium'})
         engine.loaded.clear()
         engine.client.call.return_value['reasoningEffort'] = 'ultra'
         with self.assertRaises(AcpError):
             engine.execute(settings, *callbacks)
+
+    def test_codex_resumes_saved_default_thread_at_low_effort(self):
+        import hashlib
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from codex_client import Codex
+
+        engine = Codex(self.directory, self.service.stop, self.service.emit, self.service.permission)
+        workspace, instructions = str(self.directory), '人设'
+        engine.ensure = Mock(return_value=workspace)
+        engine.client, engine.turn = Mock(), Mock(return_value='回复')
+        previous_params = {'cwd': workspace, 'model': None, 'developerInstructions': instructions,
+                           'sandbox': 'workspace-write', 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+        old_stamp = hashlib.sha256(json.dumps([engine.key, previous_params, None, []], ensure_ascii=False,
+                                              sort_keys=True).encode()).hexdigest()
+        previous, remember = {old_stamp: 'existing-thread'}.get, Mock()
+        engine.client.call.return_value = {'thread': {'id': 'existing-thread'}, 'reasoningEffort': 'low'}
+        args = (instructions, previous, remember, '继续', lambda **_: '')
+        self.assertEqual(engine.execute({'codexReasoning': ''}, *args), '回复')
+        method, params = engine.client.call.call_args.args
+        self.assertEqual((method, params['threadId']), ('thread/resume', 'existing-thread'))
+        self.assertEqual(params['config'], {'model_reasoning_effort': 'low'})
+        self.assertEqual(engine.turn.call_args.args[2], 'low')
+        remember.assert_not_called()
+        engine.loaded.clear()
+        engine.turn.reset_mock()
+        engine.client.call.return_value['reasoningEffort'] = 'xhigh'
+        with self.assertRaisesRegex(AcpError, '未确认所选推理档位'):
+            engine.execute({}, *args)
+        engine.turn.assert_not_called()
 
     def test_codex_catalog_exposes_models_from_every_page(self):
         from unittest.mock import Mock

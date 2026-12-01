@@ -165,6 +165,9 @@ internal sealed partial class WorkspaceWindow : Window
         Pick(enginePicker, "codex");
         if (!EditingCodex || ModelKey != "codexModelChoice")
             throw new InvalidDataException("无法选择 Codex 引擎。");
+        var defaultReasoning = reasoningPicker.Items[0] as ComboBoxItem;
+        if (defaultReasoning == null || Convert.ToString(defaultReasoning.Content) != "默认 · 低")
+            throw new InvalidDataException("Codex 默认推理档位显示有误。");
         PersonaPage(true);
         settings["wechatAccount"] = "wxid_first_abcd";
         settings["routes"] = new[] { Record("id", "shared", "account", "wxid_first", "name", "当前账号"),
