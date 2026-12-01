@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from acp_client import AcpError, TurnInterrupted
+from acp_client import AcpError, SessionResumeError, TurnInterrupted
 from attachments import bounded_file, copy_attachment, make_directory, media_item, safe_name
 from desktop_client import APPS
 from media_features import choose_sticker, choose_voice, sticker_enabled, voice_config
@@ -32,6 +32,7 @@ MAX_BATCH_TEXT = 15000
 YES = {'是', '好', '可以', '同意', '允许', '确认', 'yes', 'y', 'ok'}
 NO = {'否', '不', '拒绝', '取消', '不同意', 'no', 'n'}
 FILE_REQUEST = re.compile(r'文件|附件|文档|报告|图片|照片|截图|这张|这份|这页|上面|刚才|修改|改一下|(?:打开|读|看|发|转发)(?:一下)?它|第\s*[\d一二三四五六七八九十]+\s*页|PPT|PDF|DOCX|XLSX|\bOCR\b', re.I)
+IMAGE_REFERENCE = re.compile(r'图片|看图|截图|照片|[Pp](?:图|成)|(?:这|那|上一)张图')
 IMAGE_FOLLOWUP = re.compile(r'(?:(?:能看(?:到|见|清)?(?:了)?|看(?:得|不)(?:到|见|清)|打开了|看到了)[吗么嘛?？]|再看[看下]|帮我看一下)[。！？!?]*$')
 OCR_REQUEST = re.compile(r'\bOCR\b|识字|文字识别|读.{0,10}(?:字|图)|(?:图片|截图|照片|图里|图上).{0,12}(?:字|写的|写了)|提取.{0,12}文字', re.I)
 SEND_REQUEST = re.compile(r'发(?:送|回|给|来|我|一下|个|过来)|回传|传给|给我|发.*附件|send|return', re.I)
@@ -143,7 +144,7 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS bindings (
                   account TEXT NOT NULL, chat TEXT NOT NULL, signature TEXT NOT NULL, session TEXT NOT NULL,
-                  PRIMARY KEY(account,chat)
+                  PRIMARY KEY(account,chat,signature)
                 );
                 CREATE TABLE IF NOT EXISTS seen (
                   account TEXT NOT NULL, chat TEXT NOT NULL, source TEXT NOT NULL, stamp INTEGER NOT NULL,
@@ -151,6 +152,16 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS turns_chat ON turns(account,chat,id);
             ''')
+            binding_key = [row['name'] for row in self.db.execute('PRAGMA table_info(bindings)') if row['pk']]
+            if binding_key == ['account', 'chat']:
+                self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute('ALTER TABLE bindings RENAME TO bindings_legacy')
+                self.db.execute('''CREATE TABLE bindings (
+                    account TEXT NOT NULL, chat TEXT NOT NULL, signature TEXT NOT NULL, session TEXT NOT NULL,
+                    PRIMARY KEY(account,chat,signature)
+                )''')
+                self.db.execute('INSERT INTO bindings SELECT account,chat,signature,session FROM bindings_legacy')
+                self.db.execute('DROP TABLE bindings_legacy')
             columns = {row['name'] for row in self.db.execute('PRAGMA table_info(deliveries)')}
             if 'purpose' not in columns:
                 self.db.execute("ALTER TABLE deliveries ADD COLUMN purpose TEXT NOT NULL DEFAULT 'reply'")
@@ -185,8 +196,6 @@ class Store:
                         self.db.execute('INSERT INTO seen VALUES(?,?,?,?)', (account, chat, source, int(now)))
                         self.db.execute("UPDATE turns SET state='queued', text=?, touched_at=?, queued_at=? WHERE id=?",
                                         (combined, now, now if interrupted else latest['queued_at'], latest['id']))
-                        if interrupted:
-                            self.db.execute('DELETE FROM bindings WHERE account=? AND chat=?', (account, chat))
                         return latest['id']
             if append_only:
                 return None
@@ -265,7 +274,8 @@ class Store:
         if details.get('attachment'):
             return details['attachment']
         sender = details.get('sender')
-        if not sender or not (FILE_REQUEST.search(row['text']) or IMAGE_FOLLOWUP.search(row['text'])):
+        image_requested = IMAGE_REFERENCE.search(row['text']) or IMAGE_FOLLOWUP.search(row['text'])
+        if not sender or not (image_requested or FILE_REQUEST.search(row['text'])):
             return None
         with self.lock:
             previous = self.db.execute('SELECT details FROM turns WHERE account=? AND chat=? AND id<? AND created>=? '
@@ -283,7 +293,7 @@ class Store:
         if requested_types:
             return next((item for item in candidates
                          if Path(item['name']).suffix[1:].lower() in {value.lower() for value in requested_types}), None)
-        if IMAGE_FOLLOWUP.search(row['text']):
+        if image_requested:
             return next((item for item in candidates if item.get('mime', '').startswith('image/')), None)
         return candidates[0] if candidates else None
 
@@ -594,7 +604,7 @@ class ConversationService:
 
     def chat_image(self, row, details):
         if not (details.get('attachment_kind') == 'image' or IMAGE_FOLLOWUP.search(row['text'])
-                or OCR_REQUEST.search(row['text']) or re.search(r'图片|看图|截图|照片', row['text'])):
+                or OCR_REQUEST.search(row['text']) or IMAGE_REFERENCE.search(row['text'])):
             return []
         item = self.store.recent_attachment(row)
         if not item or not item.get('mime', '').startswith('image/'):
@@ -1024,7 +1034,8 @@ class ConversationService:
             except (AcpError, OSError, ValueError) as error:
                 answer, state = (str(error) if isinstance(error, AcpError) else '无法启动 Harness，请检查引擎设置。'), 'failed'
                 self.emit('error', stage='engine', status='failed', turn=row['id'], message=answer)
-                if (row['chat'] != PREVIEW and (engine in APPS or not owner and engine == 'codex')
+                if (row['chat'] != PREVIEW
+                        and (isinstance(error, SessionResumeError) or engine in APPS or not owner and engine == 'codex')
                         and control.authorized() and not control.cancelled.is_set()):
                     self.store.send_action(row['id'], row['account'], row['chat'], answer, 'engine_feedback')
             finally:

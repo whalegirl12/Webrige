@@ -154,6 +154,10 @@ class AcpError(RuntimeError):
     pass
 
 
+class SessionResumeError(AcpError):
+    """A saved session could not be resumed."""
+
+
 class TurnInterrupted(Exception):
     """A newer message has replaced a reply that has not been sent."""
 
@@ -336,7 +340,7 @@ class Harness:
         self.tools = tools
         self.client = None
         self.signature = ''
-        self.loaded = set()
+        self.loaded = {}
 
     def workspace(self, settings):
         workspace = settings.get('workspace', '')
@@ -347,13 +351,16 @@ class Harness:
             raise AcpError('请先在 DeepSeek Harness 打开一个项目，或在「引擎」选择工作区。')
         return str(Path(workspace).resolve(strict=True))
 
+    def configured_model(self, settings):
+        provider, selected = selected_model(settings.get('modelChoice'))
+        return selected if provider == self.provider else (settings.get('model', '') or 'deepseek-v4-flash')
+
     def ensure(self, settings, system):
         executable = find_harness(settings.get('harness', ''))
         if not executable:
             raise AcpError('未找到可用的 DeepSeek Harness 或 DSH Desktop。可在「模型与推理 → 高级设置」选择引擎程序。')
         workspace = self.workspace(settings)
-        engine_provider, selected = selected_model(settings.get('modelChoice'))
-        model = selected if engine_provider == self.provider else (settings.get('model', '') or 'deepseek-v4-flash')
+        model = self.configured_model(settings)
         mode = 'read-only' if settings.get('permission') == 'read-only' else 'workspace-write'
         scope = settings.get('capability', 'owner')
         stamp = hashlib.sha256(json.dumps([executable, workspace, system, settings.get('persona'), self.provider, model, mode, scope],
@@ -434,15 +441,29 @@ class Harness:
                  'env': [{'name': key, 'value': value}
                          for key, value in dict(self.tools, WEBRIGE_TOOL_SCOPE=scope).items()]}]
 
-    def vision_model(self, settings, system):
-        selected_provider, _ = selected_model(settings.get('modelChoice'))
+    def vision_model(self, options, model_choice):
+        selected_provider, _ = selected_model(model_choice)
         if selected_provider and selected_provider != self.provider:
             return ''
-        available = {selected_model(option['id']): option['id'] for option in self.catalog(settings, system)['models']}
+        available = {selected_model(option['id']): option['id'] for option in choices(config_option(options, 'model'))}
         for model in ('deepseek-flash', 'deepseek-v4-flash-vision-exp'):
             if choice := available.get((self.provider, model)):
                 return choice
         return ''
+
+    def open_session(self, identifier, workspace, mcp):
+        params = {'cwd': workspace, 'mcpServers': mcp}
+        if not identifier:
+            response = self.client.call('session/new', params)
+            identifier = response['sessionId']
+            self.loaded[identifier] = response.get('configOptions', [])
+        elif identifier not in self.loaded:
+            try:
+                response = self.client.call('session/resume', dict(params, sessionId=identifier))
+            except AcpError as error:
+                raise SessionResumeError('DeepSeek Harness 暂时无法恢复原来的会话，本轮未提交。') from error
+            self.loaded[identifier] = response.get('configOptions', [])
+        return identifier, self.loaded[identifier]
 
     def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
         workspace, stamp = self.ensure(settings, system)
@@ -450,47 +471,39 @@ class Harness:
         model, reasoning = settings.get('modelChoice', ''), settings.get('reasoning', '')
         images = {item['path']: inline_image(Path(item['path']), item['mime'])
                   for item in attachments if item['mime'].startswith('image/')}
-        temporary = False
-        if any(images.values()) and not self.client.inline_images:
-            try:
-                if vision := self.vision_model(settings, system):
-                    workspace, stamp = self.ensure(dict(settings, modelChoice=vision), system)
-                    if self.client.inline_images:
-                        model, temporary = vision, True
-                        self.on_event('log', stage='image', status='vision_route',
-                                      message='本轮图片交给当前账号可用的视觉模型。')
-            except (AcpError, OSError):
-                self.on_event('log', stage='image', status='vision_unavailable',
-                              message='当前 Harness 账号暂时没有可用的图片输入。')
-            if not temporary:
-                workspace, stamp = self.ensure(settings, system)
         if model or reasoning:
             stamp += ':' + hashlib.sha256(json.dumps([model, reasoning]).encode('utf-8')).hexdigest()
-        saved = None if temporary else previous(stamp)
-        identifier = saved or ''
-        response = None
+        saved = previous(stamp)
         try:
-            if identifier and identifier not in self.loaded:
+            identifier, options = self.open_session(saved, workspace, mcp)
+            if not saved:
+                remember(stamp, identifier)
+            configured = self.provider, self.configured_model(settings)
+            requested = model or next((option['id'] for option in choices(config_option(options, 'model'))
+                                       if selected_model(option['id']) == configured), '')
+            vision = self.vision_model(options, model) if any(images.values()) and not self.client.inline_images else ''
+            if vision:
+                self.client.call('session/close', {'sessionId': identifier})
+                self.loaded.pop(identifier, None)
                 try:
-                    response = self.client.call('session/resume', {'sessionId': identifier, 'cwd': workspace,
-                                                                   'mcpServers': mcp})
-                except AcpError:
-                    if self.stopping.is_set() or self.client.child.poll() is not None:
-                        raise
-                    identifier = ''
-            if not identifier:
-                response = self.client.call('session/new', {'cwd': workspace, 'mcpServers': mcp})
-                identifier = response['sessionId']
-            if response is not None:
-                verified = self.select_config(identifier, response.get('configOptions', []), model, reasoning)
-                effective = config_option(verified, 'reasoning_effort', 'thought_level').get('currentValue')
-                if effective:
-                    self.on_event('log', stage='reasoning', status='configured',
-                                  message='DeepSeek Harness 推理档位 ' + effective)
-            if not saved or identifier != saved:
-                if not temporary:
-                    remember(stamp, identifier)
-            self.loaded.add(identifier)
+                    self.ensure(dict(settings, modelChoice=vision), system)
+                    if self.client.inline_images:
+                        requested = vision
+                        self.on_event('log', stage='image', status='vision_route',
+                                      message='在当前 Harness 会话使用视觉模型。')
+                    else:
+                        self.ensure(settings, system)
+                except (AcpError, OSError):
+                    self.ensure(settings, system)
+                    self.on_event('log', stage='image', status='vision_unavailable',
+                                  message='当前 Harness 账号暂时没有可用的图片输入。')
+                _, options = self.open_session(identifier, workspace, mcp)
+            verified = self.select_config(identifier, options, requested, reasoning)
+            self.loaded[identifier] = verified
+            effective = config_option(verified, 'reasoning_effort', 'thought_level').get('currentValue')
+            if effective and (not saved or vision or verified != options):
+                self.on_event('log', stage='reasoning', status='configured',
+                              message='DeepSeek Harness 推理档位 ' + effective)
             extra = []
             image_status = []
             for item in attachments:
@@ -509,7 +522,7 @@ class Harness:
                                             '如实说明无法直接看图，不能说图是空白或请用户重复发送。')
                     else:
                         image_status.append('桥接已经取得附件，但未能把此文件转换成模型可读的图像。')
-            background = context(new=not saved or identifier != saved)
+            background = context(new=not saved)
             if image_status:
                 background += '\n\n【附件传递的真实状态】\n' + '\n'.join(image_status)
             parts = [{'type': 'text', 'text': background}, {'type': 'text', 'text': text}, *extra]
@@ -519,13 +532,6 @@ class Harness:
         except (AcpError, OSError, TurnInterrupted):
             self.close()
             raise
-        finally:
-            if temporary and self.client and identifier:
-                try:
-                    self.client.call('session/close', {'sessionId': identifier})
-                except (AcpError, OSError):
-                    self.close()
-                self.loaded.discard(identifier)
 
     def close(self):
         if self.client:

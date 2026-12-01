@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 
-from acp_client import AcpError, TurnInterrupted
+from acp_client import AcpError, SessionResumeError, TurnInterrupted
 from attachments import bounded_file, copy_attachment, make_directory
 from wechat_tools import handle as wechat_tool
 
@@ -32,6 +32,7 @@ DOWNLOAD = re.compile(r'^(?:下载(?:文件)?|保存到本地|Download(?: file)?
 ARTIFACT_EXTENSIONS = frozenset({'.pdf', '.pptx', '.docx', '.xlsx', '.txt', '.png', '.jpg', '.zip'})
 REQUEST_MARKER = re.compile(r'^WEBRIGE-REQUEST-([a-f0-9]{12})(?:\s|$)')
 SESSION_TOKEN = re.compile(r'[a-f0-9]{12}')
+DOUBAO_CHAT_ID = re.compile(r'conversation_[0-9]+')
 WAIT_SECONDS = 150
 DESKTOP_UI = threading.Lock()
 _WRG_GUI_MUTEX_NAME = 'Local\\webrige_gui'
@@ -139,6 +140,21 @@ def result_text(lines, token):
         return ''
     first, last = markers.index(start), markers.index(end)
     return '\n'.join(rendered[first + 1:last]).strip()
+
+
+def submitted_request(lines, token):
+    marker = f'WEBRIGE-REQUEST-{token}'
+    return any(line.strip().strip('`') == marker for item in lines for line in item.splitlines())
+
+
+def saved_session(value):
+    try:
+        record = json.loads(value)
+        if isinstance(record, dict) and SESSION_TOKEN.fullmatch(record.get('token', '')):
+            return record
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def draft_fingerprint(text):
@@ -496,45 +512,114 @@ class WindowsApp:
         return (parent is not None and parent.AutomationId == 'flow_chat_sidebar'
                 and 'group/sidebar_nav_item' in control.ClassName.split())
 
+    def doubao_sidebar(self, doc):
+        sidebars = self.find(doc, lambda item: item.AutomationId == 'flow_chat_sidebar', depth=24)
+        return sidebars[0] if len(sidebars) == 1 else None
+
+    def open_doubao_sidebar(self):
+        doc = self.document()
+        if self.doubao_sidebar(doc) is not None:
+            return doc
+        buttons = self.find(doc, lambda item: item.ControlTypeName == 'ButtonControl' and item.Name == '展开侧栏')
+        if len(buttons) == 1:
+            self.invoke(buttons[0])
+            for _ in range(10):
+                time.sleep(0.15)
+                doc = self.document()
+                if self.doubao_sidebar(doc) is not None:
+                    return doc
+        raise AcpError('豆包对话侧栏暂不可用。请展开侧栏再重试。')
+
+    def doubao_links(self, doc, include_offscreen=False):
+        sidebar = self.doubao_sidebar(doc)
+        if sidebar is None:
+            raise AcpError('豆包对话侧栏暂不可用。请展开侧栏再重试。')
+        return self.find(sidebar, lambda item: item.ControlTypeName == 'HyperlinkControl'
+                         and 'group/conversation-item' in item.ClassName.split()
+                         and DOUBAO_CHAT_ID.fullmatch(item.AutomationId), include_offscreen=include_offscreen)
+
     def session_target(self, doc):
+        if self.label == APPS['doubao'][0]:
+            current = [link.AutomationId for link in self.doubao_links(doc, include_offscreen=True)
+                       if 'current=page' in link.AriaProperties.split(';')]
+            if len(current) > 1:
+                raise AcpError('无法核验豆包唯一的当前对话。')
+            return current[0] if current else None
         targets = []
         for item in self.find(doc, lambda control: control.ControlTypeName in ('TabItemControl', 'ListItemControl')
                               and control.Name and control.Name != '新建任务'):
             selection = item.GetPattern(self.uia.PatternId.SelectionItemPattern)
             if selection and selection.IsSelected:
                 targets.append([item.ControlTypeName, item.AutomationId, item.Name])
-        return targets[0] if len(targets) == 1 else None
+        tabs = [target for target in targets if target[0] == 'TabItemControl']
+        candidates = tabs or targets
+        return candidates[0] if len(candidates) == 1 else None
 
-    def restore_session(self, saved, owns_draft):
-        if not saved:
-            return ''
+    def session_is_current(self, doc, record):
+        target = record.get('target')
+        if self.label == APPS['doubao'][0] and isinstance(target, str):
+            return bool(DOUBAO_CHAT_ID.fullmatch(target) and self.session_target(doc) == target)
+        lines = self.texts(doc)
+        token = record['token']
+        return bool(result_text(lines, token) or self.request_sent(doc, lines, token))
+
+    def request_sent(self, doc, lines, token):
+        if not submitted_request(lines, token):
+            return False
         try:
-            record = json.loads(saved)
-            token = record['token']
-            target = record.get('target')
-            if not SESSION_TOKEN.fullmatch(token):
-                return ''
-        except (KeyError, TypeError, ValueError):
-            return ''
+            editor, _ = self.composer(doc)
+            return not submitted_request([self.editor_text(editor)], token)
+        except AcpError:
+            return False
+
+    def restore_session(self, record, owns_draft):
+        if not record:
+            return None
         doc = self.document()
-        if not result_text(self.texts(doc), token) and isinstance(target, list) and len(target) == 3:
-            matches = self.find(doc, lambda item: [item.ControlTypeName, item.AutomationId, item.Name] == target)
+        if not self.session_is_current(doc, record):
+            target = record.get('target')
+            doubao = self.label == APPS['doubao'][0]
+            if doubao and isinstance(target, str) and DOUBAO_CHAT_ID.fullmatch(target):
+                matches = [link for link in self.doubao_links(doc, include_offscreen=True)
+                           if link.AutomationId == target]
+            elif isinstance(target, list) and len(target) == 3:
+                kind, automation_id, title = target
+                matches = self.find(doc, lambda item: item.ControlTypeName == kind and item.AutomationId == automation_id
+                                    and (automation_id or item.Name == title))
+                if len(matches) > 1:
+                    matches = [entry for entry in matches if entry.Name == title]
+            else:
+                return None
             if len(matches) != 1 or not matches[0].IsEnabled:
-                return ''
-            selection = matches[0].GetPattern(self.uia.PatternId.SelectionItemPattern)
-            if not selection:
-                return ''
-            selection.Select()
-            for _ in range(6):
-                time.sleep(0.15)
-                doc = self.document()
-                if result_text(self.texts(doc), token):
-                    break
-        if not result_text(self.texts(doc), token):
-            return ''
+                return None
+            editor, _ = self.composer(doc)
+            self.check_empty_draft(editor, owns_draft)
+            entry = matches[0]
+            if doubao and isinstance(target, str):
+                if entry.IsOffscreen:
+                    scroll = entry.GetPattern(self.uia.PatternId.ScrollItemPattern)
+                    if not scroll:
+                        return None
+                    scroll.ScrollIntoView()
+                self.invoke(entry)
+            else:
+                selection = entry.GetPattern(self.uia.PatternId.SelectionItemPattern)
+                if not selection:
+                    return None
+                selection.Select()
+            for _ in range(12):
+                time.sleep(0.2)
+                try:
+                    doc = self.document()
+                    if self.session_is_current(doc, record):
+                        break
+                except (AcpError, COMError):
+                    continue
+            else:
+                return None
         editor, _ = self.composer(doc)
         self.check_empty_draft(editor, owns_draft)
-        return token
+        return dict(record, target=self.session_target(doc) or record.get('target'))
 
     def empty_home(self, doc):
         panes = self.find(doc, lambda item: item.AutomationId == 'flow-chat-guidance-page')
@@ -621,11 +706,12 @@ class WindowsApp:
         finally:
             ctypes.windll.ole32.OleUninitialize()
 
-    def stage(self, prompt, token, attachments, active, can_submit, remember_draft):
+    def stage(self, prompt, token, attachments, active, can_submit, remember_draft, verify_destination=lambda: None):
         editor, container = self.composer(self.document())
         if not active():
             raise TurnInterrupted()
         if attachments:
+            verify_destination()
             self.paste(editor, [item['path'] for item in attachments], files=True)
             editor, container = self.composer(self.document())
             for _ in range(12):
@@ -641,6 +727,7 @@ class WindowsApp:
         for _ in range(3):
             if not active():
                 raise TurnInterrupted()
+            verify_destination()
             if self.editor_text(editor):
                 raise AcpError(f'{self.label}输入框出现了已有草稿，这次没有提交任务。')
             self.paste(editor, prompt)
@@ -655,6 +742,7 @@ class WindowsApp:
             remember_draft(draft)
         if not self.focused(editor):
             self.focus(editor)
+            verify_destination()
             if not draft_matches(self.editor_text(editor), prompt, token):
                 raise AcpError(f'未核验{self.label}草稿，这次没有提交任务。')
         if not can_submit():
@@ -662,7 +750,10 @@ class WindowsApp:
         if not attachments and not remember_draft(draft, submitted=True):
             raise AcpError('无法记录桌面任务提交状态，这次没有发送。')
         if not self.focused(editor):
-            raise AcpError(f'{self.label}发送前的输入框焦点已变化。')
+            self.focus(editor)
+            verify_destination()
+            if not draft_matches(self.editor_text(editor), prompt, token) or not self.focused(editor):
+                raise AcpError(f'{self.label}发送前的输入框焦点已变化。')
         self.uia.SendKeys('{Enter}', waitTime=0.15)
 
     def download(self, doc, prefix):
@@ -773,10 +864,11 @@ class WorkBuddyWindow(WindowsApp):
                         return doc
         raise AcpError('WorkBuddy 未切换到可核验的空白任务。')
 
-    def stage(self, prompt, token, attachments, active, can_submit, remember_draft):
+    def stage(self, prompt, token, attachments, active, can_submit, remember_draft, verify_destination=lambda: None):
         editor, scope = self.composer(self.document())
         if not active() or self.editor_text(editor):
             raise AcpError('WorkBuddy 的任务输入状态已变化。')
+        verify_destination()
         # Setting the accessibility value alone updates the text but does not
         # activate the desktop application's input handler or Send button.
         self.paste(editor, prompt)
@@ -916,16 +1008,28 @@ class DesktopApp:
         profile = [str(executable), system, settings.get('persona'), task,
                    settings.get(self.key + 'ModelChoice'), settings.get(self.key + 'Reasoning'),
                    settings.get(self.key + 'Workspace'), settings.get('doubaoChatMode')]
-        stamp = hashlib.sha256(json.dumps(profile, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        restored = ''
+
+        def signature(values):
+            return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+        stamp = signature(profile if workbuddy else [*profile[:3], scope, *profile[4:]])
+        restored = None
+        initial_target = None
+
         def active():
             return not self.stopping.is_set() and (not control or not control.cancelled.is_set() and control.authorized())
+
+        def verify_destination():
+            if restored:
+                if not panel.session_is_current(panel.document(), restored):
+                    raise AcpError(f'{self.label}的当前对话已变化，这次没有提交。')
+            elif not workbuddy and panel.session_target(panel.document()) != initial_target:
+                raise AcpError('豆包的当前对话已变化，这次没有提交。')
 
         def can_submit():
             if restricted:
                 panel.verify_doubao_chat()
-            if restored and not result_text(panel.texts(panel.document()), restored):
-                raise AcpError(f'{self.label}的当前对话已变化，这次没有提交。')
+            verify_destination()
             return active() and (not control or control.protect())
 
         if not DESKTOP_UI.acquire(timeout=8):
@@ -935,15 +1039,36 @@ class DesktopApp:
                 raise TurnInterrupted()
             panel = WorkBuddyWindow(self.label, executable) if workbuddy else WindowsApp(self.label, executable)
             panel.connect()
-            if not restricted:
-                restored = panel.restore_session(previous(stamp), self.owns_draft)
+            previous_target = panel.session_target(panel.open_doubao_sidebar()) if not workbuddy else None
+            saved = previous(stamp)
+            if saved:
+                restored = panel.restore_session(saved_session(saved), self.owns_draft)
+                if not restored:
+                    raise SessionResumeError(f'{self.label}暂时无法恢复原来的对话，本轮未提交。请在客户端打开原对话后重试。')
+            elif not restricted and not workbuddy:
+                # Bring forward an older owner binding when its native
+                # conversation can still be verified.
+                for old_task in (task, not task):
+                    legacy = saved_session(previous(signature([*profile[:3], old_task, *profile[4:]])))
+                    if legacy:
+                        restored = panel.restore_session(dict(legacy, task=old_task), self.owns_draft)
+                        if restored:
+                            break
+            if restored and isinstance(restored.get('task'), bool):
+                task = restored['task']
+            if restricted:
+                task = False
             if not restored:
-                panel.open_new(panel.document(), task=task, owns_draft=self.owns_draft)
-                if restricted:
-                    panel.verify_doubao_chat()
+                opened = panel.open_new(panel.document(), task=task, owns_draft=self.owns_draft)
+                if not workbuddy:
+                    initial_target = panel.session_target(opened)
+                    if initial_target and initial_target == previous_target:
+                        raise AcpError('豆包未切换到新的空白对话，本轮未提交。')
                 model = settings.get(self.key + 'ModelChoice') if task else settings.get('doubaoChatMode')
                 effort = settings.get(self.key + 'Reasoning') if task else ''
                 panel.configure(self.key, task, model, effort)
+            if restricted:
+                panel.verify_doubao_chat()
             request = (f'WEBRIGE-REQUEST-{token}\n' + (system + '\n\n' if not restored else '')
                        + '以下任务使用当前 App 内提供的工具完成。'
                          '当前任务不授权操作系统设置、磁盘、其他会话或未附上的本地文件。\n'
@@ -951,9 +1076,12 @@ class DesktopApp:
                        + f'\n\n最终答复的首行单独写 WEBRIGE-RESULT-{token}，末行单独写 WEBRIGE-DONE-{token}，中间写结果。')
             _gui_handle = _wrg_acquire_gui(30000)
             try:
-                panel.stage(request, token, () if workbuddy else attachments, active, can_submit, self.remember_draft)
+                panel.stage(request, token, () if workbuddy else attachments, active, can_submit, self.remember_draft,
+                            verify_destination=verify_destination)
             finally:
                 _wrg_release_gui(_gui_handle)
+            record = {'token': token, 'task': task, 'target': restored.get('target') if restored else initial_target}
+            remember(stamp, json.dumps(record, ensure_ascii=False))
             if panel.clipboard_restore_failed:
                 self.on_event('log', stage='engine', status='clipboard_restore_failed',
                               message='任务已提交。Windows 未能恢复输入前的剪贴板。')
@@ -962,15 +1090,18 @@ class DesktopApp:
                 time.sleep(0.65)
                 try:
                     doc = panel.document()
-                    answer = result_text(panel.texts(doc), token)
+                    lines = panel.texts(doc)
+                    answer = result_text(lines, token)
+                    if not record['target'] and (answer or panel.request_sent(doc, lines, token)):
+                        target = panel.session_target(doc)
+                        if target and (restored or target != previous_target):
+                            record['target'] = target
+                            remember(stamp, json.dumps(record, ensure_ascii=False))
                 except COMError:
                     continue
                 if answer:
                     if not active():
                         raise TurnInterrupted()
-                    if not restricted:
-                        target = panel.session_target(doc)
-                        remember(stamp, json.dumps({'token': token, 'target': target}, ensure_ascii=False))
                     try:
                         self.drafts.unlink(missing_ok=True)
                     except OSError:

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,84 @@ class DesktopDraftVerification(unittest.TestCase):
                     app.uia.SendKeys.assert_called_once_with('{Enter}', waitTime=0.15)
                     remember.assert_called_with(prompt, submitted=True)
                 app.focus.assert_called_once_with(editor)
+
+
+class SessionBindingVerification(unittest.TestCase):
+    def test_store_migrates_and_scopes_native_bindings_to_each_chat(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            filename = Path(scratch) / 'sessions.sqlite3'
+            with sqlite3.connect(filename) as old:
+                old.execute('CREATE TABLE bindings (account TEXT, chat TEXT, signature TEXT, session TEXT, PRIMARY KEY(account,chat))')
+                old.execute('INSERT INTO bindings VALUES (?,?,?,?)', ('account-a', 'owner-private', 'deepseek:scope', 'previous'))
+            old.close()
+            store = Store(filename)
+            chats = ('owner-private', 'guest-private', 'group-a@chatroom', 'group-b@chatroom', 'group-c@chatroom')
+            engines = ('deepseek', 'codex', 'doubao', 'workbuddy')
+            try:
+                for account in ('account-a', 'account-b'):
+                    for chat in chats:
+                        store.add(account, chat, 'message-1', 'sender-a', 'hello')
+                        row = store.next(account)
+                        if account == 'account-a' and chat == 'owner-private':
+                            self.assertEqual(store.get_session(row, 'deepseek:scope'), 'previous')
+                        for engine in engines:
+                            store.keep_session(row, engine + ':scope', ':'.join((account, chat, engine)))
+                        store.finish(row, 'ok', 'completed')
+            finally:
+                store.close()
+            store = Store(filename)
+            try:
+                for account in ('account-a', 'account-b'):
+                    for chat in chats:
+                        store.add(account, chat, 'message-2', 'sender-b', 'follow up')
+                        row = store.next(account)
+                        for engine in engines:
+                            self.assertEqual(store.get_session(row, engine + ':scope'), ':'.join((account, chat, engine)))
+                        store.finish(row, 'ok', 'completed')
+                store.forget('account-a', 'group-a@chatroom')
+                self.assertIsNone(store.get_session({'account': 'account-a', 'chat': 'group-a@chatroom'}, 'doubao:scope'))
+                self.assertEqual(store.get_session({'account': 'account-b', 'chat': 'group-a@chatroom'}, 'doubao:scope'),
+                                 'account-b:group-a@chatroom:doubao')
+            finally:
+                store.close()
+
+    def test_doubao_restores_a_sidebar_link_by_id_after_its_title_changes(self):
+        from unittest.mock import Mock
+        from desktop_client import APPS, WindowsApp
+
+        panel = WindowsApp.__new__(WindowsApp)
+        panel.label = APPS['doubao'][0]
+        panel.document, panel.invoke = Mock(), Mock()
+        panel.composer, panel.check_empty_draft = Mock(return_value=(Mock(), None)), Mock()
+        unrelated = Mock(AutomationId='conversation_11', IsEnabled=True, IsOffscreen=False,
+                         AriaProperties='current=page')
+        original = Mock(AutomationId='conversation_22', IsEnabled=True, IsOffscreen=False,
+                        AriaProperties='readonly=true;current=page')
+        panel.doubao_links = Mock(side_effect=[[unrelated], [unrelated, original], [original], [original]])
+        record = {'token': '001122aabbcc', 'target': 'conversation_22', 'task': False}
+        with patch('desktop_client.time.sleep'):
+            self.assertEqual(panel.restore_session(record, lambda _: False), record)
+        panel.invoke.assert_called_once_with(original)
+
+    def test_workbuddy_reselects_an_existing_task_and_verifies_its_history(self):
+        from unittest.mock import Mock
+        from desktop_client import WorkBuddyWindow
+
+        panel = WorkBuddyWindow.__new__(WorkBuddyWindow)
+        panel.label, panel.uia = 'WorkBuddy', Mock()
+        panel.document = Mock(side_effect=['other', 'original'])
+        panel.composer, panel.check_empty_draft = Mock(return_value=(Mock(), None)), Mock()
+        entry = Mock(ControlTypeName='TabItemControl', AutomationId='workbuddy-task-tab', IsEnabled=True)
+        entry.Name = '原来的任务'
+        selection = Mock(IsSelected=True)
+        entry.GetPattern.return_value = selection
+        panel.find = Mock(side_effect=[[entry], [entry]])
+        token = '001122aabbcc'
+        panel.texts = Mock(side_effect=[[], [f'WEBRIGE-RESULT-{token}', '已收到图片', f'WEBRIGE-DONE-{token}']])
+        record = {'token': token, 'target': ['TabItemControl', 'workbuddy-task-tab', '原来的任务'], 'task': True}
+        with patch('desktop_client.time.sleep'):
+            self.assertEqual(panel.restore_session(record, lambda _: False), record)
+        selection.Select.assert_called_once()
 
 
 class FakeHarness:
@@ -357,7 +436,7 @@ class Verification(unittest.TestCase):
         self.assertEqual(sent['text'], '合起来回复。')
         self.request('/api/reminders/ack', {'id': sent['id'], 'ok': True})
         self.assertEqual([item[0] for item in self.harness.turns], ['第一条', '第一条\n再补充第二条'])
-        self.assertNotEqual(self.harness.turns[0][2], self.harness.turns[1][2])
+        self.assertEqual(self.harness.turns[0][2], self.harness.turns[1][2])
         self.assertEqual(self.request('/api/reminders/due')['items'], [])
 
     def test_consecutive_messages_merge_and_group_senders_stay_separate(self):
@@ -742,7 +821,7 @@ class Verification(unittest.TestCase):
                                lambda _: None, lambda *_: None, '问题', lambda **_: '')
                 method, params = engine.client.call.call_args.args
                 self.assertEqual(method, 'thread/start')
-                self.assertTrue(params['ephemeral'])
+                self.assertFalse(params.get('ephemeral', False))
                 self.assertEqual(params['permissions'], RESTRICTED_PROFILE)
                 self.assertEqual(params['approvalPolicy'], 'never')
                 self.assertEqual({tool['name'] for tool in params['dynamicTools']}, allowed)
@@ -931,35 +1010,37 @@ class Verification(unittest.TestCase):
 
     def test_desktop_reuses_verified_session_and_injects_persona_once(self):
         from unittest.mock import Mock, patch
+        from acp_client import SessionResumeError
         from desktop_client import DesktopApp
 
         desktop = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
         panel = Mock(clipboard_restore_failed=False)
-        panel.session_target.return_value = None
-        panel.restore_session.side_effect = ['', '001122aabbcc', '']
+        panel.session_target.side_effect = [None, None, 'conversation_11', 'conversation_33', 'conversation_11']
+        panel.restore_session.side_effect = [{'token': '001122aabbcc', 'target': 'conversation_11', 'task': False}, None]
         panel.texts.side_effect = [
             ['WEBRIGE-RESULT-001122aabbcc', '首发', 'WEBRIGE-DONE-001122aabbcc'],
             ['WEBRIGE-RESULT-112233aabbcc', '续聊', 'WEBRIGE-DONE-112233aabbcc'],
-            ['WEBRIGE-RESULT-223344aabbcc', '重建', 'WEBRIGE-DONE-223344aabbcc'],
         ]
         binding = {}
-        context = Mock(side_effect=['之前的私聊历史', '会话记忆', '恢复后的私聊历史'])
+        context = Mock(side_effect=['之前的私聊历史', '会话记忆'])
         with patch('desktop_client.WindowsApp', return_value=panel), \
                 patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
                 patch('desktop_client.secrets.token_hex', side_effect=['001122aabbcc','112233aabbcc','223344aabbcc']), \
                 patch('desktop_client.time.sleep'):
-            for text in ('开始', '继续', '恢复'):
-                desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, text, context)
-        first, second, rebuilt = [call.args[0] for call in panel.stage.call_args_list]
-        self.assertEqual(panel.open_new.call_count, 2)
+            desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, '开始', context)
+            photo = {'path': str(self.directory / 'photo.png'), 'name': 'photo.png', 'mime': 'image/png'}
+            desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, '看照片', context, attachments=[photo])
+            with self.assertRaises(SessionResumeError):
+                desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, '重试', context)
+        first, second = [call.args[0] for call in panel.stage.call_args_list]
+        self.assertEqual(panel.open_new.call_count, 1)
         self.assertIn('自定义人设示例', first)
         self.assertNotIn('自定义人设示例', second)
         self.assertIn('会话记忆', second)
-        self.assertIn('恢复后的私聊历史', rebuilt)
-        self.assertIn('自定义人设示例', rebuilt)
+        self.assertEqual(panel.stage.call_args.args[2], [photo])
         self.assertEqual(len(binding), 1)
 
-    def test_scoped_doubao_uses_fresh_chat_and_only_permitted_attachments(self):
+    def test_scoped_doubao_uses_the_bound_chat_and_only_permitted_attachments(self):
         from unittest.mock import Mock
         from desktop_client import DesktopApp
 
@@ -967,9 +1048,14 @@ class Verification(unittest.TestCase):
         token = '001122aabbcc'
         panel = Mock(clipboard_restore_failed=False)
         panel.texts.return_value = [f'WEBRIGE-RESULT-{token}', '收到图片', f'WEBRIGE-DONE-{token}']
-        panel.stage.side_effect = lambda prompt, token, files, active, can_submit, remember: can_submit()
-        previous = Mock(return_value='owner conversation')
+        panel.stage.side_effect = lambda prompt, token, files, active, can_submit, remember, **kw: can_submit()
+        panel.session_target.side_effect = ['conversation_11', 'conversation_22', 'conversation_22', 'conversation_33']
+        panel.restore_session.return_value = {'token': token, 'target': 'conversation_22', 'task': False}
+        bindings = {}
         remember = Mock()
+        def save(stamp, record):
+            bindings[stamp] = record
+            remember(stamp, record)
         items = [{'path': str(self.directory / 'photo.png'), 'name': '微信图片.png',
                   'mime': 'image/png', 'inline_only': True},
                  {'path': str(self.directory / 'private.txt'), 'name': 'private.txt', 'mime': 'text/plain'}]
@@ -978,13 +1064,37 @@ class Verification(unittest.TestCase):
                 patch('desktop_client.secrets.token_hex', return_value=token), \
                 patch('desktop_client._wrg_acquire_gui', return_value=None), patch('desktop_client.time.sleep'):
             self.assertEqual(engine.execute({'capability': 'chat', 'taskOutput': str(self.directory)}, '',
-                                            previous, remember, '看看图片并发回', lambda **_: '', attachments=items), '收到图片')
-        previous.assert_not_called()
-        remember.assert_not_called()
-        panel.restore_session.assert_not_called()
+                                            bindings.get, save, '看看图片并发回', lambda **_: '', attachments=items), '收到图片')
+            self.assertEqual(engine.execute({'capability': 'chat'}, '', bindings.get, save,
+                                            '继续刚才的话题', lambda **_: ''), '收到图片')
+        panel.restore_session.assert_called_once()
+        self.assertEqual(panel.restore_session.call_args.args[0]['target'], 'conversation_22')
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(panel.open_new.call_count, 1)
         self.assertIs(panel.open_new.call_args.kwargs['task'], False)
-        self.assertEqual(panel.verify_doubao_chat.call_count, 2)
-        self.assertEqual(panel.stage.call_args.args[2], [dict(items[0], name='photo.png')])
+        self.assertEqual(panel.verify_doubao_chat.call_count, 4)
+        self.assertEqual(panel.stage.call_args_list[0].args[2], [dict(items[0], name='photo.png')])
+
+    def test_doubao_binds_submitted_chat_even_if_reply_times_out(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from desktop_client import DesktopApp
+
+        engine = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
+        panel = Mock(clipboard_restore_failed=False)
+        panel.session_target.side_effect = ['conversation_11', None, 'conversation_22']
+        panel.request_sent.return_value = True
+        panel.texts.return_value = ['WEBRIGE-REQUEST-001122aabbcc']
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 200]), sleep=Mock())
+        remember = Mock()
+        with patch('desktop_client.WindowsApp', return_value=panel), \
+                patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
+                patch('desktop_client.secrets.token_hex', return_value='001122aabbcc'), \
+                patch('desktop_client._wrg_acquire_gui', return_value=None), patch('desktop_client.time', clock):
+            with self.assertRaisesRegex(AcpError, '未取得'):
+                engine.execute({'capability': 'attachments'}, '', lambda _: None, remember, '改图', lambda **_: '')
+        self.assertEqual(json.loads(remember.call_args.args[1])['target'], 'conversation_22')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows app registration')
     def test_codex_resolves_registered_package_without_path(self):

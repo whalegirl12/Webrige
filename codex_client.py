@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 
-from acp_client import AcpError, TurnInterrupted
+from acp_client import AcpError, SessionResumeError, TurnInterrupted
 from wechat_tools import ATTACHMENT_TOOLS, TOOLS, handle as wechat_tool
 
 
@@ -312,7 +312,10 @@ class Codex:
             params['config'] = {'model_reasoning_effort': effort}
         dynamic = [dict(tool, type='function') for tool in TOOLS
                    if self.tools and (scope == 'owner' or scope == 'attachments' and tool['name'] in ATTACHMENT_TOOLS)]
-        stamp = hashlib.sha256(json.dumps([self.key, params, effort, dynamic], ensure_ascii=False,
+        profile = [self.key, params, effort, dynamic]
+        if scope != 'owner':
+            profile.extend(['persistent', scope])
+        stamp = hashlib.sha256(json.dumps(profile, ensure_ascii=False,
                                           sort_keys=True).encode()).hexdigest()
         saved = previous(stamp)
         identifier = saved
@@ -320,13 +323,11 @@ class Codex:
         if identifier and identifier not in self.loaded:
             try:
                 result = self.client.call('thread/resume', dict(params, threadId=identifier, excludeTurns=True))
-            except AcpError:
-                identifier = None
+            except AcpError as error:
+                self.close()
+                raise SessionResumeError('Codex 暂时无法恢复原来的会话，本轮未提交。') from error
         if not identifier:
-            start = dict(params, dynamicTools=dynamic)
-            if scope != 'owner':
-                start['ephemeral'] = True
-            result = self.client.call('thread/start', start)
+            result = self.client.call('thread/start', dict(params, dynamicTools=dynamic))
             identifier = result['thread']['id']
         if result is not None:
             if scope != 'owner' and (
