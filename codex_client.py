@@ -256,7 +256,7 @@ class Codex:
 
     def connect(self, executable, workspace, overrides):
         self.client = AppServer(executable, workspace, self.stopping, overrides)
-        self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.5'},
+        self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.6'},
                                         'capabilities': {'experimentalApi': True}})
         self.client.write(method='initialized', params={})
 

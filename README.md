@@ -30,8 +30,8 @@ Webrige 的微信桥接、人设、语音和朋友圈功能复用了鲸鲸 / Wha
 ### 鲸鱼女孩共同作者
 
 - **Banan1cee** 发起鲸鱼女孩，开发语音功能和插件系统，并发起 Webrige。 [GitHub](https://github.com/Banan1cee)
-- **MUCI（Muzi0336）** 参与鲸鱼女孩的内核架构、桌面启动器、自动化构建与测试，推动人设模块化和预设管理。 [GitHub](https://github.com/Muzi0336) · [人设与预设改动](https://github.com/Banan1cee/whale_girl/pull/159)
-- **zhengzhou（xmuzhou）** 参与鲸鱼女孩的记忆系统、对话预算和视觉模型接入，并改进微信桥接的异常处理和执行回执。 [GitHub](https://github.com/xmuzhou) · [微信桥接修复](https://github.com/Banan1cee/whale_girl/commit/c548f4d)
+- **Muzi0336** 参与鲸鱼女孩的内核架构、桌面启动器、自动化构建与测试，推动人设模块化和预设管理。 [GitHub](https://github.com/Muzi0336) · [人设与预设改动](https://github.com/Banan1cee/whale_girl/pull/159)
+- **xmuzhou** 参与鲸鱼女孩的记忆系统、对话预算和视觉模型接入，并改进微信桥接的异常处理和执行回执。 [GitHub](https://github.com/xmuzhou) · [微信桥接修复](https://github.com/Banan1cee/whale_girl/commit/c548f4d)
 
 也感谢 **lx-1203** 为原项目贡献代码，和 **Xiaokun2233** 为原项目实现群聊连续消息合并。 [原项目社区致谢](https://github.com/Banan1cee/whale_girl/blob/main/website/content/team.json) · [群聊消息合并](https://github.com/Banan1cee/whale_girl/pull/157)
 

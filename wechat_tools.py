@@ -35,7 +35,7 @@ ATTACHMENT_TOOLS = frozenset({'ocr', 'document', 'send_file'})
 
 def handle(method, params, environment=None):
     if method == 'initialize':
-        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.5.5'},
+        return {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'webrige-wechat', 'version': '0.5.6'},
                 'capabilities': {'tools': {}}}
     if method == 'ping':
         return {}
