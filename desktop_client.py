@@ -297,6 +297,12 @@ class WindowsApp:
         value = editor.GetPattern(self.uia.PatternId.ValuePattern)
         if value and isinstance(value.Value, str) and value.Value.strip():
             return value.Value.strip()
+        # Chromium can include Tiptap's placeholder in the UIA text range.
+        if 'ProseMirror' in editor.ClassName.split() and any(
+            {'is-empty', 'is-editor-empty'}.issubset(child.ClassName.split())
+            for child in editor.GetChildren()
+        ):
+            return ''
         text = editor.GetPattern(self.uia.PatternId.TextPattern)
         if text:
             document = text.DocumentRange.GetText(-1)
@@ -640,7 +646,9 @@ class WindowsApp:
         if not attachments:
             remember_draft(draft)
         if not self.focused(editor):
-            raise AcpError(f'未核验{self.label}草稿，这次没有提交任务。')
+            self.focus(editor)
+            if not draft_matches(self.editor_text(editor), prompt, token):
+                raise AcpError(f'未核验{self.label}草稿，这次没有提交任务。')
         if not can_submit():
             raise TurnInterrupted()
         if not attachments and not remember_draft(draft, submitted=True):

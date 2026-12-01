@@ -67,6 +67,55 @@ class HarnessDiscovery(unittest.TestCase):
         self.assertEqual(desktop_launcher(official), [str(official), '--expose-internals', str(cli)])
 
 
+class DesktopDraftVerification(unittest.TestCase):
+    def test_doubao_placeholder_only_counts_as_empty_in_a_marked_editor(self):
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from desktop_client import WindowsApp
+
+        app = WindowsApp.__new__(WindowsApp)
+        app.label, app.uia = '豆包', Mock()
+        placeholder = '发消息，或输入 /'
+        text = Mock(DocumentRange=Mock(GetText=Mock(return_value=placeholder + '\n')))
+        paragraph = Mock(ClassName='is-empty is-editor-empty')
+        editor = Mock(ClassName='tiptap ProseMirror', GetChildren=Mock(return_value=[paragraph]))
+        editor.GetPattern.side_effect = lambda key: text if key == app.uia.PatternId.TextPattern else None
+        self.assertEqual(app.check_empty_draft(editor, lambda _: False), '')
+
+        # Identical text in a nonempty editor is still protected as a draft.
+        paragraph.ClassName = ''
+        with self.assertRaisesRegex(AcpError, '未发送草稿'):
+            app.check_empty_draft(editor, lambda _: False)
+
+    def test_doubao_rechecks_the_draft_after_restoring_focus(self):
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from desktop_client import WindowsApp
+
+        token = '0aba83e029a1'
+        prompt = f'WEBRIGE-REQUEST-{token}\n合成测试消息'
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                app = WindowsApp.__new__(WindowsApp)
+                app.label, app.uia = '豆包', Mock()
+                app.document, app.paste, app.focus = Mock(), Mock(), Mock()
+                editor = Mock()
+                app.composer = Mock(return_value=(editor, None))
+                app.editor_text = Mock(side_effect=['', prompt, prompt + ('用户补充' if changed else '')])
+                app.focused = Mock(side_effect=[False, True])
+                submit, remember = Mock(return_value=True), Mock(return_value=True)
+                if changed:
+                    with self.assertRaisesRegex(AcpError, '未核验'):
+                        app.stage(prompt, token, (), lambda: True, submit, remember)
+                    app.uia.SendKeys.assert_not_called()
+                    submit.assert_not_called()
+                else:
+                    app.stage(prompt, token, (), lambda: True, submit, remember)
+                    app.uia.SendKeys.assert_called_once_with('{Enter}', waitTime=0.15)
+                    remember.assert_called_with(prompt, submitted=True)
+                app.focus.assert_called_once_with(editor)
+
+
 class FakeHarness:
     def __init__(self):
         self.turns = []
@@ -736,7 +785,7 @@ class Verification(unittest.TestCase):
         token = '0aba83e029a1'
         body = '\n'.join(['完整的多行消息'] * 110) + '\nWEBRIGE-RESULT-' + token + '\nWEBRIGE-DONE-' + token
         prompt = f'WEBRIGE-REQUEST-{token}\n{body}'
-        editor = Mock()
+        editor = Mock(ClassName='ProseMirror', GetChildren=Mock(return_value=[]))
         editor.GetPattern.side_effect = [None, Mock(DocumentRange=Mock(GetText=Mock(return_value=prompt)))]
         app = object.__new__(WindowsApp)
         app.uia = Mock()
