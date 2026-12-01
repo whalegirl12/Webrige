@@ -12,14 +12,59 @@ import unittest
 from zipfile import ZipFile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from acp_client import TurnInterrupted, workspaces
+from acp_client import TurnInterrupted, desktop_launcher, find_harness, workspaces
 from conversation import ConversationService, Store, PREVIEW
 from webrige import config_for_bridge, start_http
 from media_features import choose_sticker, choose_voice, sync_voice
 from reply_format import wechat_bubbles
+
+
+class HarnessDiscovery(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.local = self.root / 'Local AppData'
+        self.community = self.root / 'Custom install' / 'DSH Desktop.exe'
+        self.community_cli = self.community.parent / 'resources/app/lib/desktop-cli.js'
+        self.community_core = self.community.parent / 'resources/app/node_modules/@deepseek-ai/dsh/lib/bin.js'
+        for path in (self.community, self.community_cli, self.community_core):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.enterContext(patch.dict(os.environ, {'LOCALAPPDATA': str(self.local),
+                                                  'ProgramFiles': str(self.root / 'Program Files')}))
+
+    def test_custom_dsh_desktop_uses_its_packaged_cli(self):
+        with patch('acp_client.dsh_desktop_shortcuts') as shortcuts:
+            self.assertEqual(find_harness(str(self.community)), str(self.community))
+        shortcuts.assert_not_called()
+        self.assertEqual(desktop_launcher(self.community),
+                         [str(self.community), '--expose-internals', str(self.community_cli)])
+
+    def test_community_shortcut_requires_both_runtime_files(self):
+        broken = self.root / 'Incomplete install' / 'DSH Desktop.exe'
+        broken.parent.mkdir()
+        broken.touch()
+        with patch('acp_client.dsh_desktop_shortcuts', return_value=[str(broken), str(self.community)]):
+            self.assertEqual(find_harness(), str(self.community))
+            self.community_core.unlink()
+            self.assertEqual(find_harness(), '')
+
+    def test_official_default_still_uses_its_asar_cli(self):
+        official = self.local / 'Programs/DeepSeek Harness/DeepSeek Harness.exe'
+        archive = official.parent / 'resources/app.asar'
+        archive.parent.mkdir(parents=True)
+        archive.touch()
+        official.touch()
+        with patch('acp_client.dsh_desktop_shortcuts', return_value=[str(self.community)]) as shortcuts:
+            self.assertEqual(find_harness(), str(official))
+        shortcuts.assert_not_called()
+        cli = archive / 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
+        self.assertEqual(desktop_launcher(official), [str(official), '--expose-internals', str(cli)])
 
 
 class FakeHarness:

@@ -6,12 +6,14 @@ Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息
 
 从 [Releases](https://github.com/Banan1cee/Webrige/releases) 下载 Windows x64 安装程序。
 
-1. 打开 DeepSeek Harness，登录并选定工作区。
+1. 打开 DeepSeek Harness 官方桌面版或 Anywhere Labs DSH Desktop，登录并选定工作区。
 2. 在桌面微信登录后打开 Webrige，在「微信桥接」启动桥接并接入要使用的会话。
 3. 在「人设」载入预设。修改职业、外观、性格、背景和说话方式后，点「保存人设」。
 4. 可以从微信发来图片或文档，再说明要如何处理。如果需要回传，在任务里明确说「把修改后的文件发给我」。
 
 初次配置、会话权限、主人审批、语音和诊断说明见 [使用说明](使用说明.txt)。普通会话默认可聊天和看图，仍在只读的隔离引擎中运行。开放会话附件后，可处理该会话提交的文件。主人私聊可使用 DeepSeek Harness、Codex、豆包或 WorkBuddy。桌面客户端任务依赖应用版本暴露的 Windows 无障碍控件。
+
+使用 Anywhere Labs DSH Desktop 时，在 Webrige 里选「DeepSeek Harness」引擎。Webrige 会尝试通过开始菜单发现自定义目录里的安装，也可在「模型与推理 → 高级设置 → 选择引擎程序」手动选择 `DSH Desktop.exe`。
 
 ## 从源码构建
 
