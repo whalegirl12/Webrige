@@ -5,16 +5,38 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import threading
 import time
 
 from acp_client import AcpError, TurnInterrupted
-from wechat_tools import TOOLS, handle as wechat_tool
+from wechat_tools import ATTACHMENT_TOOLS, TOOLS, handle as wechat_tool
 
 
 _package_executable = ''
+RESTRICTED_PROFILE = 'webrige_restricted'
+RESTRICTED_FEATURES = (
+    'apps', 'code_mode', 'code_mode_host', 'computer_use', 'hooks', 'memories', 'multi_agent',
+    'multi_agent_v2', 'plugins', 'shell_tool', 'skill_mcp_dependency_install', 'unified_exec', 'view_image',
+)
+RESTRICTED_OVERRIDES = (
+    f'default_permissions="{RESTRICTED_PROFILE}"',
+    f'permissions.{RESTRICTED_PROFILE}.filesystem={{":root"="deny"}}',
+    f'permissions.{RESTRICTED_PROFILE}.network={{enabled=false}}',
+    'project_doc_max_bytes=0',
+    'web_search="disabled"',
+    *(f'features.{name}=false' for name in RESTRICTED_FEATURES),
+)
+
+
+def enabled_mcp_servers(config):
+    servers = config.get('mcp_servers') or {}
+    if not isinstance(servers, dict):
+        raise AcpError('无法核验 Codex 的 MCP 配置。')
+    return [name for name, server in servers.items()
+            if not isinstance(server, dict) or server.get('enabled') is not False]
 
 
 def packaged_codex():
@@ -90,11 +112,14 @@ def scoped_file_permissions(profile):
 
 
 class AppServer:
-    def __init__(self, executable, workspace, stop):
+    def __init__(self, executable, workspace, stop, overrides=()):
         self.stop = stop
         self.sequence = 0
         self.frames = queue.Queue()
-        self.proc = subprocess.Popen([executable, 'app-server', '--listen', 'stdio://'], cwd=workspace,
+        command = [executable, 'app-server', '--listen', 'stdio://']
+        for override in overrides:
+            command.extend(['-c', override])
+        self.proc = subprocess.Popen(command, cwd=workspace,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      encoding='utf-8', errors='replace',
                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -181,8 +206,11 @@ class Codex:
         self.loaded = set()
 
     def workspace(self, settings):
-        picked = settings.get('codexWorkspace')
+        restricted = settings.get('capability', 'owner') != 'owner'
+        picked = settings.get('workspace' if restricted else 'codexWorkspace')
         if not isinstance(picked, str) or not picked:
+            if restricted:
+                raise AcpError('当前会话没有可用的 Codex 隔离工作区。')
             picked = self.state / 'codex-workspace'
             picked.mkdir(exist_ok=True)
         path = Path(picked)
@@ -195,24 +223,52 @@ class Codex:
         if not executable:
             raise AcpError('未发现 Codex。请先安装并登录 Codex，或在「模型与推理」选择 codex.exe。')
         workspace = self.workspace(settings)
-        key = executable, workspace
+        restricted = settings.get('capability', 'owner') != 'owner'
+        key = executable, workspace, restricted
         if self.client and self.key == key and self.client.proc.poll() is None:
             return workspace
         self.close()
-        self.client = AppServer(executable, workspace, self.stopping)
         try:
-            self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.5'},
-                                            'capabilities': {'experimentalApi': True}})
-            self.client.write(method='initialized', params={})
+            self.connect(executable, workspace, RESTRICTED_OVERRIDES if restricted else ())
+            if restricted:
+                config = self.client.call('config/read', {'cwd': workspace})['config']
+                if servers := enabled_mcp_servers(config):
+                    if any(not re.fullmatch(r'[a-zA-Z0-9_-]+', name) for name in servers):
+                        raise AcpError('无法在受限会话中隔离 Codex 的自定义 MCP 服务。')
+                    self.close()
+                    disabled = tuple(f'mcp_servers.{name}.enabled=false' for name in servers)
+                    self.connect(executable, workspace, RESTRICTED_OVERRIDES + disabled)
+                    config = self.client.call('config/read', {'cwd': workspace})['config']
+                self.verify_restricted_config(config)
             account = self.client.call('account/read', {'refreshToken': False})
             if account.get('requiresOpenaiAuth') and not account.get('account'):
                 raise AcpError('请先在本机 Codex 登录，再回 Webrige。')
+        except (KeyError, TypeError) as error:
+            self.close()
+            raise AcpError('无法核验 Codex 的隔离配置。') from error
         except (AcpError, OSError):
             self.close()
             raise
         self.key = key
         self.on_event('engine', message='本机 Codex 已连接', engine='codex', workspace=workspace)
         return workspace
+
+    def connect(self, executable, workspace, overrides):
+        self.client = AppServer(executable, workspace, self.stopping, overrides)
+        self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.5'},
+                                        'capabilities': {'experimentalApi': True}})
+        self.client.write(method='initialized', params={})
+
+    def verify_restricted_config(self, config):
+        features = config.get('features') or {}
+        profile = (config.get('permissions') or {}).get(RESTRICTED_PROFILE) or {}
+        filesystem = {name: access for name, access in (profile.get('filesystem') or {}).items()
+                      if access is not None}
+        if (any(features.get(name) is not False for name in RESTRICTED_FEATURES)
+                or enabled_mcp_servers(config) or config.get('web_search') != 'disabled'
+                or config.get('project_doc_max_bytes') != 0 or profile.get('extends') is not None
+                or filesystem != {':root': 'deny'} or (profile.get('network') or {}).get('enabled') is not False):
+            raise AcpError('Codex 未确认会话的隔离配置，未提交任务。')
 
     def catalog(self, settings, system, selected=''):
         self.ensure(settings)
@@ -244,13 +300,18 @@ class Codex:
         model = settings.get('codexModelChoice') or None
         effort = settings.get('codexReasoning') or None
         sandbox = 'read-only' if settings.get('permission') == 'read-only' else 'workspace-write'
+        scope = settings.get('capability', 'owner')
         params = {'cwd': workspace, 'model': model, 'developerInstructions': system,
                   'sandbox': sandbox, 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+        if scope != 'owner':
+            params.pop('sandbox')
+            params.update(permissions=RESTRICTED_PROFILE, approvalPolicy='never')
         if effort:
             # Persist the setting on the thread as well as overriding the
             # individual turn. The desktop thread header reads its own config.
             params['config'] = {'model_reasoning_effort': effort}
-        dynamic = [dict(tool, type='function') for tool in TOOLS] if self.tools else []
+        dynamic = [dict(tool, type='function') for tool in TOOLS
+                   if self.tools and (scope == 'owner' or scope == 'attachments' and tool['name'] in ATTACHMENT_TOOLS)]
         stamp = hashlib.sha256(json.dumps([self.key, params, effort, dynamic], ensure_ascii=False,
                                           sort_keys=True).encode()).hexdigest()
         saved = previous(stamp)
@@ -262,9 +323,19 @@ class Codex:
             except AcpError:
                 identifier = None
         if not identifier:
-            result = self.client.call('thread/start', dict(params, dynamicTools=dynamic))
+            start = dict(params, dynamicTools=dynamic)
+            if scope != 'owner':
+                start['ephemeral'] = True
+            result = self.client.call('thread/start', start)
             identifier = result['thread']['id']
         if result is not None:
+            if scope != 'owner' and (
+                (result.get('activePermissionProfile') or {}).get('id') != RESTRICTED_PROFILE
+                or result.get('approvalPolicy') != 'never'
+                or result.get('sandbox') != {'type': 'readOnly', 'networkAccess': False}
+            ):
+                self.close()
+                raise AcpError('Codex 未确认本轮会话的只读权限，未提交任务。')
             confirmed = result.get('reasoningEffort')
             if effort and confirmed != effort:
                 raise AcpError('Codex 未确认所选推理档位，请刷新模型与推理。')

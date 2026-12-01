@@ -1,6 +1,8 @@
 Webrige 0.5.5 · Windows x64
 
-在「模型与推理」可选择 DeepSeek Harness、Codex、豆包或 WorkBuddy。请先在对应 Windows 客户端登录。Codex 默认使用 Webrige 专用工作区，可在高级设置选择其他目录。桌面客户端可选择模型和附件成果目录，并沿用 App 内的工具权限。推理档位以「刷新模型与推理」读到的原生选项为准。桌面引擎只从主人私聊或本机试聊提交任务。客户端未暴露可验证的控件时，Webrige 会提示无法提交。
+在「模型与推理」可选择 DeepSeek Harness、Codex、豆包或 WorkBuddy。该选择适用于所有会话的后续消息，各会话仍沿用原有权限。请先在对应 Windows 客户端登录。Codex 默认使用 Webrige 专用工作区，可在高级设置选择其他目录。推理档位以「刷新模型与推理」读到的原生选项为准。
+
+豆包的普通会话在客户端的「对话」模式处理。主人私聊和本机试聊可使用桌面引擎的原生工作任务。受限会话需要客户端支持可核验的权限，无法确认时 Webrige 会提示本次未提交。
 
 使用 Anywhere Labs DSH Desktop 时，在 Webrige 里选「DeepSeek Harness」引擎。Webrige 会尝试从开始菜单发现安装，也可在「高级设置 → 选择引擎程序」手动选择 DSH Desktop.exe。
 

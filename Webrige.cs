@@ -914,7 +914,7 @@ internal sealed partial class WorkspaceWindow : Window
         var patToggle = Toggle("启用微信拍一拍（私聊可自动回拍）", Preference(settings, "patEnabled"));
         patToggle.Click += delegate { settings["patEnabled"] = patToggle.IsChecked == true; Save(); };
         page.Children.Add(Card(Column(Label("附件和微信互动", 16, true), Gap(8),
-            Label("普通会话可聊天和看图，使用隔离的 DeepSeek Harness。开放附件后可处理本会话交来的文件。", 13, false, "#52686B"),
+            Label("会话使用「模型与推理」所选引擎。开放附件后可处理本会话交来的文件。普通会话仍使用各自的权限范围。", 13, false, "#52686B"),
             Gap(8), patToggle, momentsToggle,
             Label("本人账号使用右侧设置的微信授权接收人。发布结果会在微信和诊断页显示。", 12, false, "#52686B"))));
         FilterContacts();
@@ -1168,7 +1168,7 @@ internal sealed partial class WorkspaceWindow : Window
             advancedCard.Visibility = EditingDesktopApp ? Visibility.Collapsed : Visibility.Visible;
             appHint.Visibility = EditingDesktopApp ? Visibility.Visible : Visibility.Collapsed;
             appHint.Text = Selected(enginePicker) == "doubao" ? "对话和文件任务可分别选择豆包模式。工作区用于微信附件和成果，豆包项目在客户端内管理。"
-                : "在主人私聊或本机试聊中使用。这里选择微信附件和成果目录，WorkBuddy 分组在客户端内管理。";
+                : "主人私聊和本机试聊可使用 WorkBuddy 工作任务。其他会话需要客户端支持可核验的受限权限。";
         };
         fillPath();
         updateVisibility();

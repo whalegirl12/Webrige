@@ -195,6 +195,7 @@ class WindowsApp:
 
     def connect(self):
         hits = []
+        titled = []
         minimized = []
         g = self.windows
 
@@ -206,7 +207,7 @@ class WindowsApp:
             if not g.IsWindowVisible(hwnd) or g.IsIconic(hwnd):
                 return
             if g.GetWindowText(hwnd) == self.label:
-                hits.append(hwnd)
+                titled.append(hwnd)
                 return
             try:
                 root = self.uia.ControlFromHandle(hwnd)
@@ -217,7 +218,7 @@ class WindowsApp:
                 pass
 
         g.EnumWindows(find, None)
-        if not hits:
+        if not titled and not hits:
             if len(minimized) == 1:
                 from bridge.window_activation import activate
 
@@ -225,13 +226,14 @@ class WindowsApp:
             elif not minimized:
                 os.startfile(str(self.executable))
             deadline = time.monotonic() + 8
-            while not hits and time.monotonic() < deadline:
+            while not titled and not hits and time.monotonic() < deadline:
                 time.sleep(0.25)
                 minimized.clear()
                 g.EnumWindows(find, None)
-        if len(hits) != 1:
+        candidates = titled or hits
+        if len(candidates) != 1:
             raise AcpError(f'请在本机打开并登录{self.label}，保留一个主窗口。')
-        self.hwnd = hits[0]
+        self.hwnd = candidates[0]
         self.pid = self.processes.GetWindowThreadProcessId(self.hwnd)[1]
 
     def controls(self, root, depth=42, limit=1800, include_offscreen=False):
@@ -334,6 +336,12 @@ class WindowsApp:
         if len(candidates) != 1:
             raise AcpError(f'找不到{self.label}的模型入口。请在客户端打开空白任务。')
         return candidates[0]
+
+    def verify_doubao_chat(self):
+        self.model_trigger('doubao', task=False)
+        if self.find(self.document(), lambda item: item.ControlTypeName == 'ButtonControl'
+                     and item.Name in {'本地电脑', '虚拟桌面', '云电脑'}):
+            raise AcpError('豆包当前处于工作任务模式，未提交受限会话。')
 
     def open_model_menu(self, key, task):
         trigger = self.model_trigger(key, task)
@@ -479,7 +487,7 @@ class WindowsApp:
                 editor, _ = self.composer(doc)
                 if not self.editor_text(editor) and (editor.GetRuntimeId() != old_identity or self.empty_home(doc)):
                     return doc
-            except COMError:
+            except (AcpError, COMError):
                 continue
         raise AcpError(f'{self.label}没有打开空白会话。')
 
@@ -795,6 +803,11 @@ class DesktopApp:
         self.drafts = self.state / 'desktop-app-tasks' / key / 'pending-draft.json'
 
     def workspace(self, settings):
+        if settings.get('capability', 'owner') != 'owner':
+            path = settings.get('workspace')
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise AcpError(f'当前会话没有可用的{self.label}隔离工作区。')
+            return str(make_directory(Path(path)))
         custom = settings.get(self.key + 'Workspace')
         if custom:
             chosen = Path(custom)
@@ -872,16 +885,21 @@ class DesktopApp:
             return False
 
     def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
-        if settings.get('capability', 'owner') != 'owner':
-            raise AcpError('桌面客户端只能在主人私聊或本机试聊中使用。')
+        scope = settings.get('capability', 'owner')
+        restricted = scope != 'owner'
         executable = installed_app(self.key)
         if executable is None:
             raise AcpError(f'未发现{self.label} Windows 客户端。')
+        if restricted and self.key == 'workbuddy':
+            raise AcpError('当前 WorkBuddy 接口无法核验本轮受限权限，未提交任务。')
+        if scope == 'chat':
+            attachments = [dict(item, name=Path(item['path']).name) for item in attachments
+                           if item.get('inline_only') and item['mime'].startswith('image/')]
         token = secrets.token_hex(6)
         prefix = 'webrige-' + token
-        output = settings.get('taskOutput')
+        output = settings.get('taskOutput') if scope != 'chat' else None
         wants_file = bool(output and re.search(r'发(?:回|给|过来)|回传|下载|另存|交付|send back', text, re.I)
-                          and (attachments or re.search(r'文件|图片|文档|表格|PDF|PPT|file|image', text, re.I)))
+                          and (attachments or re.search(r'文件|图片|照片|截图|文档|表格|PDF|PPT|file|image', text, re.I)))
         workbuddy = self.key == 'workbuddy'
         sources = ''
         if workbuddy and attachments:
@@ -892,7 +910,9 @@ class DesktopApp:
             artifact = (f'成果请使用文件工具保存到这个本机目录：{output}\n'
                         f'文件名使用 {prefix} 加所需扩展名。保存完成后再回复。\n' if workbuddy
                         else f'如生成成果文件，请令文件名为 {prefix}. 加原任务所需的扩展名，并提供下载。\n')
-        task = workbuddy or bool(attachments) or wants_file
+        # Ordinary Doubao chats upload the supplied files without opening a
+        # native work surface that may have access to the user's projects.
+        task = workbuddy or not restricted and (bool(attachments) or wants_file)
         profile = [str(executable), system, settings.get('persona'), task,
                    settings.get(self.key + 'ModelChoice'), settings.get(self.key + 'Reasoning'),
                    settings.get(self.key + 'Workspace'), settings.get('doubaoChatMode')]
@@ -902,6 +922,8 @@ class DesktopApp:
             return not self.stopping.is_set() and (not control or not control.cancelled.is_set() and control.authorized())
 
         def can_submit():
+            if restricted:
+                panel.verify_doubao_chat()
             if restored and not result_text(panel.texts(panel.document()), restored):
                 raise AcpError(f'{self.label}的当前对话已变化，这次没有提交。')
             return active() and (not control or control.protect())
@@ -913,9 +935,12 @@ class DesktopApp:
                 raise TurnInterrupted()
             panel = WorkBuddyWindow(self.label, executable) if workbuddy else WindowsApp(self.label, executable)
             panel.connect()
-            restored = panel.restore_session(previous(stamp), self.owns_draft)
+            if not restricted:
+                restored = panel.restore_session(previous(stamp), self.owns_draft)
             if not restored:
                 panel.open_new(panel.document(), task=task, owns_draft=self.owns_draft)
+                if restricted:
+                    panel.verify_doubao_chat()
                 model = settings.get(self.key + 'ModelChoice') if task else settings.get('doubaoChatMode')
                 effort = settings.get(self.key + 'Reasoning') if task else ''
                 panel.configure(self.key, task, model, effort)
@@ -943,8 +968,9 @@ class DesktopApp:
                 if answer:
                     if not active():
                         raise TurnInterrupted()
-                    target = panel.session_target(doc)
-                    remember(stamp, json.dumps({'token': token, 'target': target}, ensure_ascii=False))
+                    if not restricted:
+                        target = panel.session_target(doc)
+                        remember(stamp, json.dumps({'token': token, 'target': target}, ensure_ascii=False))
                     try:
                         self.drafts.unlink(missing_ok=True)
                     except OSError:

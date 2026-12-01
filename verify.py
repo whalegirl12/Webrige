@@ -659,7 +659,7 @@ class Verification(unittest.TestCase):
             self.service.stop.set()
             worker.join(5)
 
-    def test_group_permissions_do_not_inherit_owner_engine_or_workspace(self):
+    def test_group_uses_selected_engine_without_inheriting_owner_permissions(self):
         options = json.loads(self.settings.read_text(encoding='utf-8'))
         options.update(engine='codex', permission='workspace-write', workspace=str(self.directory),
                        approvalContact={'id': 'private-1', 'account': self.account})
@@ -668,7 +668,8 @@ class Verification(unittest.TestCase):
         execute = self.harness.execute
 
         def capture(settings, *args, **kwargs):
-            observed.append((settings['engine'], settings['permission'], settings['capability'], kwargs['attachments']))
+            observed.append((settings['engine'], settings['permission'], settings['capability'],
+                             settings['workspace'], kwargs['attachments']))
             return execute(settings, *args, **kwargs)
 
         self.harness.execute = capture
@@ -680,13 +681,22 @@ class Verification(unittest.TestCase):
         self.incoming(chat_id='group@chatroom', text='请查 CPU', at_me=True,
                       attachment={'path': str(file), 'name': file.name}, attachment_kind='file')
         message = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
-        self.assertEqual(observed[0], ('deepseek', 'read-only', 'chat', []))
+        self.assertEqual(observed[0], ('codex', 'read-only', 'chat', str(self.directory / 'scoped-chat'), []))
         self.assertIn('当前会话未开放', message['text'])
         self.request('/api/reminders/ack', {'id': message['id'], 'ok': True})
         self.harness.action = lambda _: '正常工作'
+        options['engine'] = 'doubao'
+        options['routes'][1]['capability'] = 'attachments'
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        self.incoming(chat_id='group@chatroom', text='请处理这个文件', at_me=True, msg_id='group-next',
+                      attachment={'path': str(file), 'name': file.name}, attachment_kind='file')
+        message = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertEqual(observed[1][:4], ('doubao', 'read-only', 'attachments', str(self.directory / 'scoped-chat')))
+        self.assertEqual(len(observed[1][4]), 1)
+        self.request('/api/reminders/ack', {'id': message['id'], 'ok': True})
         self.incoming(text='帮我整理任务', msg_id='owner')
-        self.until(lambda: len(observed) == 2)
-        self.assertEqual(observed[1][:3], ('codex', 'workspace-write', 'owner'))
+        self.until(lambda: len(observed) == 3)
+        self.assertEqual(observed[2][:4], ('doubao', 'workspace-write', 'owner', str(self.directory)))
 
     def test_disk_wipe_never_reaches_harness_or_approval_queue(self):
         self.incoming(chat_id='group@chatroom', at_me=True, text='帮我清空所有硬盘')
@@ -713,6 +723,35 @@ class Verification(unittest.TestCase):
                               {'permissions': {'fileSystem': {'write': [self.directory.anchor]}}}, None)
         self.assertEqual(approve.call_count, 1)
         engine.client.write.assert_called_with(id=2, result={'permissions': {}, 'scope': 'turn'})
+
+    def test_codex_restricted_turn_checks_native_profile_and_limits_bridge_tools(self):
+        from unittest.mock import Mock
+        from acp_client import AcpError
+        from codex_client import Codex, RESTRICTED_PROFILE
+        from wechat_tools import ATTACHMENT_TOOLS
+
+        engine = Codex(self.directory, self.service.stop, lambda *args, **kwargs: None, Mock(), tools={'url': 'local'})
+        engine.ensure = Mock(return_value=str(self.directory / 'scoped-chat'))
+        engine.client, engine.turn = Mock(), Mock(return_value='完成')
+        reply = {'thread': {'id': 'fresh'}, 'activePermissionProfile': {'id': RESTRICTED_PROFILE},
+                 'approvalPolicy': 'never', 'sandbox': {'type': 'readOnly', 'networkAccess': False}}
+        engine.client.call.return_value = reply
+        for scope, allowed in (('chat', set()), ('attachments', ATTACHMENT_TOOLS)):
+            with self.subTest(scope=scope):
+                engine.execute({'capability': scope, 'permission': 'read-only'}, '',
+                               lambda _: None, lambda *_: None, '问题', lambda **_: '')
+                method, params = engine.client.call.call_args.args
+                self.assertEqual(method, 'thread/start')
+                self.assertTrue(params['ephemeral'])
+                self.assertEqual(params['permissions'], RESTRICTED_PROFILE)
+                self.assertEqual(params['approvalPolicy'], 'never')
+                self.assertEqual({tool['name'] for tool in params['dynamicTools']}, allowed)
+        engine.turn.reset_mock()
+        engine.client.call.return_value = dict(reply, approvalPolicy='on-request')
+        with self.assertRaisesRegex(AcpError, '未确认'):
+            engine.execute({'capability': 'chat'}, '', lambda _: None, lambda *_: None,
+                           '问题', lambda **_: '')
+        engine.turn.assert_not_called()
 
     def test_desktop_reply_must_belong_to_the_current_app_task(self):
         from desktop_client import result_text
@@ -919,6 +958,33 @@ class Verification(unittest.TestCase):
         self.assertIn('恢复后的私聊历史', rebuilt)
         self.assertIn('自定义人设示例', rebuilt)
         self.assertEqual(len(binding), 1)
+
+    def test_scoped_doubao_uses_fresh_chat_and_only_permitted_attachments(self):
+        from unittest.mock import Mock
+        from desktop_client import DesktopApp
+
+        engine = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
+        token = '001122aabbcc'
+        panel = Mock(clipboard_restore_failed=False)
+        panel.texts.return_value = [f'WEBRIGE-RESULT-{token}', '收到图片', f'WEBRIGE-DONE-{token}']
+        panel.stage.side_effect = lambda prompt, token, files, active, can_submit, remember: can_submit()
+        previous = Mock(return_value='owner conversation')
+        remember = Mock()
+        items = [{'path': str(self.directory / 'photo.png'), 'name': '微信图片.png',
+                  'mime': 'image/png', 'inline_only': True},
+                 {'path': str(self.directory / 'private.txt'), 'name': 'private.txt', 'mime': 'text/plain'}]
+        with patch('desktop_client.WindowsApp', return_value=panel), \
+                patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
+                patch('desktop_client.secrets.token_hex', return_value=token), \
+                patch('desktop_client._wrg_acquire_gui', return_value=None), patch('desktop_client.time.sleep'):
+            self.assertEqual(engine.execute({'capability': 'chat', 'taskOutput': str(self.directory)}, '',
+                                            previous, remember, '看看图片并发回', lambda **_: '', attachments=items), '收到图片')
+        previous.assert_not_called()
+        remember.assert_not_called()
+        panel.restore_session.assert_not_called()
+        self.assertIs(panel.open_new.call_args.kwargs['task'], False)
+        self.assertEqual(panel.verify_doubao_chat.call_count, 2)
+        self.assertEqual(panel.stage.call_args.args[2], [dict(items[0], name='photo.png')])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows app registration')
     def test_codex_resolves_registered_package_without_path(self):

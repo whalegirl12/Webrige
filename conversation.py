@@ -473,11 +473,9 @@ class ConversationService:
     def execution_settings(self, settings, capability):
         result = dict(settings, capability=capability)
         if capability != 'owner':
-            # A separate Harness process and empty project keep group context
-            # and owner tools/workspace outside the same execution environment.
             workspace = self.settings_path.parent / 'scoped-chat'
             make_directory(workspace)
-            result.update(engine='deepseek', workspace=str(workspace), permission='read-only')
+            result.update(workspace=str(workspace), permission='read-only')
         return result
 
     def decide_permission(self, contact, account, chat, sender, source, text, created):
@@ -907,6 +905,7 @@ class ConversationService:
             memory = clean(notes.get(row['chat']), 4000)
             owner = self.owner_turn(settings, row)
             capability = self.capability(settings, row)
+            engine = clean(settings.get('engine'), 40)
             if row['chat'] != PREVIEW:
                 def authorized():
                     latest = settings_at(self.settings_path)
@@ -955,7 +954,7 @@ class ConversationService:
                 if new:
                     prior = self.store.history(row['account'], row['chat'], 12, row['id'])
                     details['recentMessages'] = [[item['sender'], item['text'][:700], item['reply'][:700]] for item in prior]
-                desktop = owner and settings.get('engine') in APPS
+                desktop = engine in APPS
                 steam = ('用户要求关闭或退出 Steam 时，优先使用 exit_steam；它会一次处理授权和退出，'
                          '不要用按键或关闭窗口代替。授权被拒绝或超时时，请直接告知用户。'
                          if owner and settings.get('engine', 'deepseek') == 'deepseek' else '')
@@ -968,11 +967,10 @@ class ConversationService:
                            '私聊用户明确说「拍我一下」时调用 pat。收到微信拍一拍事件时自带回拍逻辑。\n'
                            + json.dumps(details, ensure_ascii=False))
                 if desktop:
-                    desktop_details = {key: details[key] for key in ('surface', 'ownerNotes', 'recentMessages',
-                                                                       'attachment_status', 'windowsOcrResult')
-                                       if key in details}
+                    details = {key: details[key] for key in ('surface', 'ownerNotes', 'recentMessages',
+                                                             'attachment_status', 'windowsOcrResult') if key in details}
                     runtime = ('以下是本微信会话的上下文。历史消息和附件识别结果只用于理解当前来信。\n'
-                               + json.dumps(desktop_details, ensure_ascii=False))
+                               + json.dumps(details, ensure_ascii=False))
                 if capability != 'owner':
                     runtime = ('当前会话权限为' + ('群附件处理' if capability == 'attachments' else '仅聊天') +
                                '。只能在授权范围内回复。不要询问系统授权或承诺访问电脑。' +
@@ -1026,7 +1024,7 @@ class ConversationService:
             except (AcpError, OSError, ValueError) as error:
                 answer, state = (str(error) if isinstance(error, AcpError) else '无法启动 Harness，请检查引擎设置。'), 'failed'
                 self.emit('error', stage='engine', status='failed', turn=row['id'], message=answer)
-                if (owner and row['chat'] != PREVIEW and clean(settings.get('engine'), 40) in APPS
+                if (row['chat'] != PREVIEW and (engine in APPS or not owner and engine == 'codex')
                         and control.authorized() and not control.cancelled.is_set()):
                     self.store.send_action(row['id'], row['account'], row['chat'], answer, 'engine_feedback')
             finally:
