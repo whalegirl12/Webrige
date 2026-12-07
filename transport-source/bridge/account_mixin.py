@@ -298,6 +298,12 @@ class AccountMixin:
         if self.foreground_is_moments():
             # 切换朋友圈不代表账号失效，不在此时物化隐藏主窗的控件树。
             return probe, [], []
+        if getattr(G, 'WEBRIGE_NATIVE_UIA', False) and selected:
+            candidates = [window['hwnd'] for window in G.uia_boot._iter_windows()
+                          if window.get('process_name') == 'weixin.exe']
+            matched = [(hwnd, pid) for hwnd, pid in G.uia_boot.account_window_candidates(win32gui, win32process, candidates)
+                       if pid and self._window_account_matches(pid) is True]
+            return probe, [], matched
         out = []
         try:
             hwnds = list(probe._wechat_hwnds() or ())

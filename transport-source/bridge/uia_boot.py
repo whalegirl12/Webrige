@@ -193,6 +193,7 @@ def _iter_windows() -> List[dict]:
             out.append({
                 "hwnd": int(h),
                 "pid": int(pid),
+                "process_name": name,
                 "title": title,
                 "cls": cls,
                 "area": area,
@@ -510,7 +511,7 @@ class _TrayRect(ctypes.Structure):
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
-def click_tray_icon(hwnd: int = 0, log=None) -> bool:
+def click_tray_icon(hwnd: int = 0, log=None, *, allowed=None) -> bool:
     """真实点击同一个微信进程的托盘图标，返回是否点中。
 
     优先用 ``Shell_NotifyIconGetRect`` 找图标位置，再移动鼠标点击。只尝试
@@ -535,6 +536,8 @@ def click_tray_icon(hwnd: int = 0, log=None) -> bool:
             target_pid = int(win32process.GetWindowThreadProcessId(hwnd)[1] or 0)
         except Exception:
             target_pid = 0
+    if allowed is not None and (not target_pid or not allowed()):
+        return False
 
     handles = []
     for win in _iter_windows():
@@ -571,6 +574,14 @@ def click_tray_icon(hwnd: int = 0, log=None) -> bool:
             if rect.right <= rect.left or rect.bottom <= rect.top:
                 continue
             try:
+                if allowed is not None:
+                    shell = win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), 2)
+                    if (not allowed() or win32process.GetWindowThreadProcessId(handle)[1] != target_pid
+                            or not shell or win32gui.GetClassName(shell) not in {
+                                'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'NotifyIconOverflowWindow',
+                                'TopLevelWindowForOverflowXamlIsland',
+                            }):
+                        continue
                 u32 = ctypes.windll.user32
                 old = wintypes.POINT()
                 u32.GetCursorPos(ctypes.byref(old))

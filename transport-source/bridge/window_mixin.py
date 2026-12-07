@@ -203,6 +203,19 @@ class WindowMixin:
         所以它只作为「后台发送失败后」的第二次尝试。
         """
         hwnd = int(self.ACCOUNT.get('hwnd') or 0)
+        if getattr(G, 'WEBRIGE_NATIVE_UIA', False):
+            from window_activation import await_attachment_foreground
+            import win32gui
+
+            def allowed():
+                return (hwnd and hwnd == self.ACCOUNT.get('hwnd') and
+                        self.wechat_window_alive() and self.account_send_allowed('微信窗口复核'))
+
+            def visible_foreground(target):
+                return (win32gui.GetForegroundWindow() == target and win32gui.IsWindowVisible(target)
+                        and not win32gui.IsIconic(target))
+
+            return bool(await_attachment_foreground(hwnd, visible_foreground, allowed) and allowed() and fn())
         if not hwnd:
             if require_foreground:
                 G.log('前台发送：找不到已选微信窗口，本次未发送')

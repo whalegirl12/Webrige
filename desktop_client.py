@@ -1,5 +1,6 @@
 """Drive the user's logged-in desktop app through Windows accessibility."""
 
+from contextlib import ExitStack
 import ctypes
 import hashlib
 import json
@@ -51,7 +52,7 @@ def _wrg_acquire_gui(timeout_ms=30000):
         handle = kernel32.CreateMutexW(None, False, _WRG_GUI_MUTEX_NAME)
         if not handle:
             return None
-        if kernel32.WaitForSingleObject(handle, int(timeout_ms)) != 0:
+        if kernel32.WaitForSingleObject(handle, int(timeout_ms)) not in (0, 0x80):
             kernel32.CloseHandle(handle)
             return None
         return handle
@@ -81,6 +82,8 @@ class _WrgGuiMutex:
 
     def __enter__(self):
         self.handle = _wrg_acquire_gui(self.timeout_ms)
+        if not self.handle:
+            raise AcpError('微信或桌面引擎正在操作窗口，本轮未提交。')
         return self
 
     def __exit__(self, *exc):
@@ -160,7 +163,10 @@ def saved_session(value):
 def draft_fingerprint(text):
     # WorkBuddy 新任务模式会把首行当标题，标记不一定在开头，按子串找。
     match = re.search(r'WEBRIGE-(?:REQUEST|RESULT)-([a-f0-9]{12})', text or '')
-    return {'token': match[1], 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()} if match else None
+    if not match:
+        return None
+    normalized = text.replace('\r\n', '\n').replace('\r', '\n').strip()
+    return {'token': match[1], 'sha256': hashlib.sha256(normalized.encode('utf-8')).hexdigest()}
 
 
 def draft_matches(draft, prompt, token, *, title_removed=False):
@@ -730,6 +736,8 @@ class WindowsApp:
             verify_destination()
             if self.editor_text(editor):
                 raise AcpError(f'{self.label}输入框出现了已有草稿，这次没有提交任务。')
+            if not attachments and not remember_draft(prompt):
+                raise AcpError('无法记录 Webrige 草稿归属，本轮未输入。')
             self.paste(editor, prompt)
             editor, _ = self.composer(self.document())
             draft = self.editor_text(editor)
@@ -738,8 +746,8 @@ class WindowsApp:
             time.sleep(0.25)
         if not draft_matches(draft, prompt, token):
             raise AcpError(f'未核验{self.label}草稿，这次没有提交任务。')
-        if not attachments:
-            remember_draft(draft)
+        if not attachments and not remember_draft(draft):
+            raise AcpError('无法更新 Webrige 草稿归属，本轮未提交。')
         if not self.focused(editor):
             self.focus(editor)
             verify_destination()
@@ -920,7 +928,13 @@ class DesktopApp:
         if not DESKTOP_UI.acquire(blocking=False):
             options['message'] = f'{self.label}菜单暂未刷新，桌面引擎正在处理会话。'
             return options
+        cleanup = ExitStack()
+        cleanup.callback(DESKTOP_UI.release)
         try:
+            from uiautomation import UIAutomationInitializerInThread
+
+            cleanup.enter_context(UIAutomationInitializerInThread())
+            cleanup.enter_context(_WrgGuiMutex(1500))
             panel = WorkBuddyWindow(self.label, path) if self.key == 'workbuddy' else WindowsApp(self.label, path)
             panel.connect()
             if panel.windows.GetForegroundWindow() != panel.hwnd:
@@ -944,20 +958,26 @@ class DesktopApp:
         except (COMError, OSError, RuntimeError) as error:
             options['message'] = str(error) if isinstance(error, AcpError) else f'暂时无法读取{self.label}菜单。'
         finally:
-            DESKTOP_UI.release()
+            cleanup.close()
         return options
 
     def saved_draft(self, text):
         fingerprint = draft_fingerprint(text)
         if fingerprint is None:
             return {}
+        records = self.draft_records()
+        digests = {fingerprint['sha256'], hashlib.sha256(text.encode('utf-8')).hexdigest()}
+        return next((record for record in records if record.get('token') == fingerprint['token']
+                     and record.get('sha256') in digests), {})
+
+    def draft_records(self):
         try:
-            record = json.loads(self.drafts.read_text(encoding='utf-8'))
-            if isinstance(record, dict) and all(record.get(key) == value for key, value in fingerprint.items()):
-                return record
+            saved = json.loads(self.drafts.read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            pass
-        return {}
+            return []
+        if isinstance(saved, dict):
+            saved = [saved]
+        return [record for record in saved if isinstance(record, dict)] if isinstance(saved, list) else []
 
     def owns_draft(self, text):
         return bool(self.saved_draft(text))
@@ -967,10 +987,15 @@ class DesktopApp:
         if record is None:
             return False
         record['submitted'] = submitted
+        records = [record, *(previous for previous in self.draft_records()
+                             if previous.get('token') != record['token'] or previous.get('sha256') != record['sha256'])]
+        return self.write_draft_records(records[:16])
+
+    def write_draft_records(self, records):
         try:
             make_directory(self.drafts.parent)
             temporary = self.drafts.with_suffix('.tmp')
-            temporary.write_text(json.dumps(record), encoding='utf-8')
+            temporary.write_text(json.dumps(records), encoding='utf-8')
             temporary.replace(self.drafts)
             return True
         except (OSError, ValueError):
@@ -1034,52 +1059,54 @@ class DesktopApp:
 
         if not DESKTOP_UI.acquire(timeout=8):
             raise AcpError(f'{self.label}正在读取模型设置，请稍等后重试。')
+        cleanup = ExitStack()
+        cleanup.callback(DESKTOP_UI.release)
         try:
             if not active():
                 raise TurnInterrupted()
+            from uiautomation import UIAutomationInitializerInThread
+
+            cleanup.enter_context(UIAutomationInitializerInThread())
             panel = WorkBuddyWindow(self.label, executable) if workbuddy else WindowsApp(self.label, executable)
-            panel.connect()
-            previous_target = panel.session_target(panel.open_doubao_sidebar()) if not workbuddy else None
-            saved = previous(stamp)
-            if saved:
-                restored = panel.restore_session(saved_session(saved), self.owns_draft)
+            with _WrgGuiMutex():
+                panel.connect()
+                previous_target = panel.session_target(panel.open_doubao_sidebar()) if not workbuddy else None
+                saved = previous(stamp)
+                if saved:
+                    restored = panel.restore_session(saved_session(saved), self.owns_draft)
+                    if not restored:
+                        raise SessionResumeError(f'{self.label}暂时无法恢复原来的对话，本轮未提交。请在客户端打开原对话后重试。')
+                elif not restricted and not workbuddy:
+                    # Bring forward an older owner binding when its native
+                    # conversation can still be verified.
+                    for old_task in (task, not task):
+                        legacy = saved_session(previous(signature([*profile[:3], old_task, *profile[4:]])))
+                        if legacy:
+                            restored = panel.restore_session(dict(legacy, task=old_task), self.owns_draft)
+                            if restored:
+                                break
+                if restored and isinstance(restored.get('task'), bool):
+                    task = restored['task']
+                if restricted:
+                    task = False
                 if not restored:
-                    raise SessionResumeError(f'{self.label}暂时无法恢复原来的对话，本轮未提交。请在客户端打开原对话后重试。')
-            elif not restricted and not workbuddy:
-                # Bring forward an older owner binding when its native
-                # conversation can still be verified.
-                for old_task in (task, not task):
-                    legacy = saved_session(previous(signature([*profile[:3], old_task, *profile[4:]])))
-                    if legacy:
-                        restored = panel.restore_session(dict(legacy, task=old_task), self.owns_draft)
-                        if restored:
-                            break
-            if restored and isinstance(restored.get('task'), bool):
-                task = restored['task']
-            if restricted:
-                task = False
-            if not restored:
-                opened = panel.open_new(panel.document(), task=task, owns_draft=self.owns_draft)
-                if not workbuddy:
-                    initial_target = panel.session_target(opened)
-                    if initial_target and initial_target == previous_target:
-                        raise AcpError('豆包未切换到新的空白对话，本轮未提交。')
-                model = settings.get(self.key + 'ModelChoice') if task else settings.get('doubaoChatMode')
-                effort = settings.get(self.key + 'Reasoning') if task else ''
-                panel.configure(self.key, task, model, effort)
-            if restricted:
-                panel.verify_doubao_chat()
-            request = (f'WEBRIGE-REQUEST-{token}\n' + (system + '\n\n' if not restored else '')
-                       + '以下任务使用当前 App 内提供的工具完成。'
-                         '当前任务不授权操作系统设置、磁盘、其他会话或未附上的本地文件。\n'
-                       + context(new=not restored) + '\n' + sources + artifact + '\n当前任务：\n' + text
-                       + f'\n\n最终答复的首行单独写 WEBRIGE-RESULT-{token}，末行单独写 WEBRIGE-DONE-{token}，中间写结果。')
-            _gui_handle = _wrg_acquire_gui(30000)
-            try:
+                    opened = panel.open_new(panel.document(), task=task, owns_draft=self.owns_draft)
+                    if not workbuddy:
+                        initial_target = panel.session_target(opened)
+                        if initial_target and initial_target == previous_target:
+                            raise AcpError('豆包未切换到新的空白对话，本轮未提交。')
+                    model = settings.get(self.key + 'ModelChoice') if task else settings.get('doubaoChatMode')
+                    effort = settings.get(self.key + 'Reasoning') if task else ''
+                    panel.configure(self.key, task, model, effort)
+                if restricted:
+                    panel.verify_doubao_chat()
+                request = (f'WEBRIGE-REQUEST-{token}\n' + (system + '\n\n' if not restored else '')
+                           + '以下任务使用当前 App 内提供的工具完成。'
+                             '当前任务不授权操作系统设置、磁盘、其他会话或未附上的本地文件。\n'
+                           + context(new=not restored) + '\n' + sources + artifact + '\n当前任务：\n' + text
+                           + f'\n\n最终答复的首行单独写 WEBRIGE-RESULT-{token}，末行单独写 WEBRIGE-DONE-{token}，中间写结果。')
                 panel.stage(request, token, () if workbuddy else attachments, active, can_submit, self.remember_draft,
                             verify_destination=verify_destination)
-            finally:
-                _wrg_release_gui(_gui_handle)
             record = {'token': token, 'task': task, 'target': restored.get('target') if restored else initial_target}
             remember(stamp, json.dumps(record, ensure_ascii=False))
             if panel.clipboard_restore_failed:
@@ -1102,10 +1129,9 @@ class DesktopApp:
                 if answer:
                     if not active():
                         raise TurnInterrupted()
-                    try:
-                        self.drafts.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    records = self.draft_records()
+                    if any(item.get('token') == token for item in records):
+                        self.write_draft_records([item for item in records if item.get('token') != token])
                     if wants_file:
                         answer += '\n' + self.deliver_artifact(panel, doc, prefix, Path(output), active)
                     return answer
@@ -1117,7 +1143,7 @@ class DesktopApp:
                 raise
             raise AcpError(f'{self.label}桌面控件或附件暂不可用。') from error
         finally:
-            DESKTOP_UI.release()
+            cleanup.close()
 
     def deliver_artifact(self, panel, doc, prefix, output, active):
         if not active() or not self.tools:

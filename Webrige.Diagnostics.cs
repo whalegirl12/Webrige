@@ -130,8 +130,10 @@ internal sealed partial class WorkspaceWindow
         diagnosticCheckList.Children.Clear();
         foreach (var row in diagnosticChecks)
         {
-            bool ok = Object.Equals(Value(row, "ok"), true);
-            var mark = Label(ok ? "✓" : "✕", 16, true, ok ? "#126D4D" : "#BA343B");
+            object status = Value(row, "ok");
+            bool ok = Object.Equals(status, true);
+            var mark = status == null ? Label("–", 16, true, "#52686B")
+                : Label(ok ? "✓" : "✕", 16, true, ok ? "#126D4D" : "#BA343B");
             mark.Width = 22;
             var item = new DockPanel { Margin = new Thickness(0, 0, 0, 7) };
             DockPanel.SetDock(mark, Dock.Left);

@@ -17,6 +17,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 from acp_client import find_harness, harness_home
 from codex_client import find_codex
+from desktop_client import APPS, installed_app
 from wechat_accounts import account_directory
 
 
@@ -45,10 +46,14 @@ def uia_probe(handle, selected):
     if ctypes.windll.user32.IsHungAppWindow(ctypes.c_void_p(hwnd)):
         return {'ok': False, 'detail': '微信主窗口无响应。微信恢复后可重新检查原生 UIA。'}
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-    process = psutil.Process(pid)
-    owners = {parent.parent for file in process.open_files() for parent in Path(file.path).parents
-              if parent.name.lower() == 'db_storage'}
-    if process.name().lower() not in {'weixin.exe', 'wechat.exe'} or len(owners) != 1 or next(iter(owners)).name != selected:
+    try:
+        process = psutil.Process(pid)
+        executable = process.name().lower()
+        owners = {parent.parent for file in process.open_files() for parent in Path(file.path).parents
+                  if parent.name.lower() == 'db_storage'}
+    except psutil.AccessDenied:
+        return {'ok': False, 'detail': 'Windows 拒绝读取微信主进程的账号归属，发送尚不可用。请检查微信和 Webrige 是否由同一 Windows 用户以相同权限运行。'}
+    if executable not in {'weixin.exe', 'wechat.exe'} or len(owners) != 1 or next(iter(owners)).name != selected:
         return {'ok': False, 'detail': '无法证明这个微信窗口属于所选账号。'}
     layout = WeChatUIA(hwnd=hwnd).describe_layout()
     anchors = layout.get('anchors', {})
@@ -127,14 +132,31 @@ def snapshot(install, state, settings, health, last_seen, ready, uptime, port):
         (install / 'ffmpeg.exe').is_file() or list((install / 'python/Lib/site-packages/imageio_ffmpeg/binaries').glob('ffmpeg*.exe')))
     add('FFmpeg', ffmpeg, '转换微信媒体的组件可用。' if ffmpeg else '当前未检测到 FFmpeg，部分微信媒体转换可能受影响。')
     engine = settings.get('engine', 'deepseek')
-    label = 'Codex' if engine == 'codex' else 'DeepSeek Harness'
-    installed = bool(find_codex(settings.get('codexPath', ''))) if engine == 'codex' else (
-        engine == 'deepseek' and bool(find_harness(settings.get('harness', ''))))
-    add('模型引擎', installed, '已找到 ' + label + '。' if installed else '没有找到已启用的模型引擎。')
-    account_path = (Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
-                    if engine == 'codex' else harness_home() / '.credentials.yaml')
-    signed_in = installed and account_path.is_file()
-    add('模型账号', signed_in, '检测到 ' + label + ' 登录记录，有效性以实际请求为准。' if signed_in else '请在 ' + label + ' 桌面端登录。')
+    if isinstance(engine, str) and engine in APPS:
+        label = APPS[engine][0]
+        installed = bool(installed_app(engine))
+        add('模型引擎', installed, '已找到 ' + label + ' Windows 客户端。' if installed else
+            '未找到 ' + label + ' Windows 客户端。')
+        if installed:
+            rows.append({'name': '模型账号', 'ok': None,
+                         'detail': '请在 ' + label + ' 确认登录，再用本机试聊验证。'})
+        else:
+            add('模型账号', False, '请先安装并登录 ' + label + '。')
+    elif engine in ('codex', 'deepseek'):
+        if engine == 'codex':
+            label = 'Codex'
+            installed = bool(find_codex(settings.get('codexPath', '')))
+            account_path = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
+        else:
+            label = 'DeepSeek Harness'
+            installed = bool(find_harness(settings.get('harness', '')))
+            account_path = harness_home() / '.credentials.yaml'
+        add('模型引擎', installed, '已找到 ' + label + '。' if installed else '未找到 ' + label + '。')
+        signed_in = installed and account_path.is_file()
+        add('模型账号', signed_in, '检测到 ' + label + ' 登录记录，有效性以实际请求为准。' if signed_in else
+            '请在 ' + label + ' 桌面端登录。')
+    else:
+        add('模型引擎', False, '请在「模型与推理」选择可用引擎。')
     absent = [name for name in RUNTIME_FILES if not (install / name).is_file()]
     add('运行时清单', not absent, 'Python、Node.js、文档和语音组件齐备。' if not absent else '缺少：' + '、'.join(absent))
     wheelhouse = any((install / name).is_dir() for name in ('wheelhouse', 'runtime/wheelhouse', 'python/wheelhouse'))

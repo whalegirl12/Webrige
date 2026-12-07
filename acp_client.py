@@ -177,6 +177,24 @@ def choices(option):
     return result
 
 
+def acp_error_message(error):
+    detail = (str(error.get('message', '')) + ' ' + str(error.get('data', ''))).casefold()
+    credential_error = any(term in detail for term in (
+        'credential', 'api key', 'api_key', 'sign-in', 'sign in', 'log in', 'logged in', 'unauth', '401'))
+    if 'deepseek_api_key' in detail or (credential_error and 'deepseek-official' in detail):
+        return ('所选模型使用 DeepSeek API Key。请在模型列表选带「DSH 账号」的版本，'
+                '或在 DSH 配置此 API Key。')
+    if 'model_unavailable' in detail or 'model unavailable' in detail:
+        return '当前模型在 DSH 中不可用，请刷新「模型与推理」并选择可用的模型。'
+    if credential_error:
+        if 'deepseek-account' in detail or any(term in detail for term in ('sign-in', 'sign in', 'log in', 'logged in')):
+            return 'DSH 账号登录状态不可用，请在 DSH Desktop 确认登录后重试。'
+        return '所选模型的认证失败，请检查 DSH 中这个模型对应的登录状态或 API Key。'
+    if any(term in detail for term in ('session', 'not found', 'invalid params')):
+        return '该 Harness 会话暂时无法打开。'
+    return 'DeepSeek Harness 未完成请求，请检查其运行和网络状态。'
+
+
 class AcpClient:
     """One ACP process at a time. Commands, updates and permission replies share stdio."""
 
@@ -249,14 +267,7 @@ class AcpClient:
                 self.handle(frame)
             elif frame.get('id') == sequence:
                 if error := frame.get('error'):
-                    message = str(error.get('message', ''))
-                    detail = str(error.get('data', ''))
-                    searchable = (message + detail).lower()
-                    if any(word in searchable for word in ('credential', 'sign-in', '401', 'unauth', 'account', 'model_unavailable')):
-                        raise AcpError('请在 DeepSeek Harness 桌面端登录，确认账号可用后重试。')
-                    if any(word in searchable for word in ('session', 'not found', 'invalid params')):
-                        raise AcpError('该 Harness 会话暂时无法打开。')
-                    raise AcpError('DeepSeek Harness 未完成请求，请检查其运行和网络状态。')
+                    raise AcpError(acp_error_message(error))
                 return frame.get('result') or {}
         raise AcpError('已停止。')
 
@@ -428,7 +439,13 @@ class Harness:
                 options = self.select_config(identifier, options, selected)
             model = config_option(options, 'model')
             reasoning = config_option(options, 'reasoning_effort', 'thought_level')
-            return {'models': choices(model), 'reasoning': choices(reasoning),
+            models = choices(model)
+            labels = {'deepseek-account': 'DSH 账号', 'deepseek-official': 'API Key'}
+            for item in models:
+                provider, _ = selected_model(item['id'])
+                if provider in labels:
+                    item['name'] += ' · ' + labels[provider]
+            return {'models': models, 'reasoning': choices(reasoning),
                     'currentModel': model.get('currentValue', ''), 'currentReasoning': reasoning.get('currentValue', '')}
         finally:
             self.client.call('session/close', {'sessionId': identifier})

@@ -2,6 +2,7 @@
 
 import os
 import _thread
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 import sys
@@ -14,9 +15,10 @@ os.environ['WEBRIGE_NATIVE_UIA'] = '1'
 DATA = Path(os.environ['WEBRIGE_BRIDGE_DATA'])
 STATE = Path(os.environ.get('WEBRIGE_STATE') or DATA.parent.parent)
 SETTINGS = Path(os.environ.get('WEBRIGE_SETTINGS') or STATE / 'settings.json')
+DELIVERY_ID = ContextVar('delivery_id', default=None)
 sys.path.insert(0, str(ROOT))
 from attachments import fingerprint, make_directory
-from conversation import routes, settings_at
+from conversation import group_mentions_only, routes, settings_at
 from media_features import asr_runtime, section, sticker_enabled
 from wechat_accounts import account_directory
 sys.path[:0] = [str(ROOT / 'bridge'), str(ROOT / 'examples')]
@@ -27,6 +29,8 @@ import moments
 from pat import looks_like_pat, parse_pat, targets_self
 
 bridge.WEBRIGE_UIA_ONLY = True
+bridge.WEBRIGE_FOREGROUND_REPLY = True
+bridge.WEBRIGE_VISUAL_REPLY = True
 bridge.WEBRIGE_NATIVE_UIA = True
 bridge.WEBRIGE_REQUIRE_WINDOW_OWNERSHIP = True
 
@@ -68,6 +72,11 @@ class WebrigeBridge(BridgeRuntime):
         if not selected or selected != self.db.account or not super().account_send_allowed(where, engine):
             return False
         return self._window_account_matches(self.ACCOUNT.get('pid')) is True
+
+    def send_policy_allows(self, chat_username, chat_display_name):
+        identifier = DELIVERY_ID.get()
+        return ((identifier is None or self.media_allowed(identifier))
+                and super().send_policy_allows(chat_username, chat_display_name))
 
     def attachment_kind(self, msg):
         if msg.get('type') == '图片':
@@ -138,6 +147,9 @@ class WebrigeBridge(BridgeRuntime):
         from receiver_mixin import parse_quote_content, quote_content_text
 
         group = chat.endswith('@chatroom')
+        settings = settings_at(SETTINGS)
+        rule = routes(settings, self.db.wxid).get(chat)
+        mention_required = group_mentions_only(chat, rule or {})
         content = bridge.fix_garbled((msg.get('content') or '').strip())
         if group:
             content = bridge._GROUP_SENDER_PREFIX_RE.sub('', content, count=1).strip()
@@ -151,11 +163,9 @@ class WebrigeBridge(BridgeRuntime):
                 return
             content = '对方在微信里拍了拍你。'
         elif kind or msg.get('type') in ('语音', '表情', '动画表情'):
-            settings = settings_at(SETTINGS)
-            rule = routes(settings, self.db.wxid).get(chat)
             if not rule or not rule.get('enabled', True) or (rule.get('sender') and rule['sender'] != sender):
                 return
-            if not kind and group and rule.get('mode') == 'at':
+            if not kind and mention_required:
                 return
             if kind:
                 try:
@@ -166,7 +176,7 @@ class WebrigeBridge(BridgeRuntime):
                     content = '收到微信' + ('图片' if kind == 'image' else '文件') + '附件。'
                 else:
                     print('WEBRIGE: 附件读取未完成，请确认微信已下载对应消息。', flush=True)
-                    if group and rule.get('mode') == 'at':
+                    if mention_required:
                         return
                     content = '微信发来了一条附件消息，但桥接未取得文件。请如实告知用户，等待重新发送。'
             elif msg.get('type') == '语音':
@@ -186,12 +196,8 @@ class WebrigeBridge(BridgeRuntime):
         display = self.db.get_nickname(sender) or '微信联系人'
         if not pat_event and bridge.is_system_notice(chat, display, content):
             return
-        mention = bool(pat_event)
-        if group and '@' in content:
-            mention = bridge.mention_meta.self_mentioned(self.db, chat, msg, self.self_identity_ids())
-            if mention is None:
-                names = self.self_mention_names(chat)
-                mention = bool(bridge.mention.analyze(content, names, self.display_name(chat))['addressed'])
+        mention = bool(group and not pat_event and '@' in content
+                       and bridge.mention_meta.self_mentioned(self.db, chat, msg, self.self_identity_ids()) is True)
         payload = {'account_id': self.db.wxid, 'chat_id': chat, 'sender_id': sender, 'senderName': display,
                    'text': content, 'at_me': bool(mention),
                    'message_kind': 'pat' if pat_event else 'text' if msg.get('type') == '文本' else 'other',
@@ -269,12 +275,12 @@ class WebrigeBridge(BridgeRuntime):
     def start_reminder_watch(self):
         from reminder_watch import ReminderRunner, _owned_reminder_send
         from runtime_kernel_api import KernelApi
-        from send_attempt import SendResult
+        from send_attempt import SendResult, last_result
         from sticker_transport import confirm_delivery, db_identity, watermark
 
         api = self.delivery_api = KernelApi(bridge.LOCAL_HTTP, self.bot_url.rsplit('/webhook', 1)[0], self.token)
 
-        def dispatch(item, text):
+        def send_item(item, text):
             target = item['wxid']
             name = self.display_name(target)
             identifier = item['id']
@@ -320,6 +326,11 @@ class WebrigeBridge(BridgeRuntime):
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 pass
             outcome = _owned_reminder_send(self.send_text, (text, name, target), target, text)
+            if outcome is False:
+                result = last_result()
+                if result and result.reason in ('uia_unavailable', 'uia_foreground_unavailable', 'uia_clipboard_unavailable',
+                                                'uia_editor_focus_unavailable', 'uia_editor_changed'):
+                    return result
             if baseline is not None and isinstance(outcome, SendResult) and outcome.may_have_sent:
                 with self.send_lock:
                     proof = confirm_delivery(db, target, baseline, identity,
@@ -329,11 +340,25 @@ class WebrigeBridge(BridgeRuntime):
                     return True
             return outcome
 
+        def dispatch(item, text):
+            context = DELIVERY_ID.set(item['id'])
+            try:
+                return send_item(item, text)
+            finally:
+                DELIVERY_ID.reset(context)
+
         def ack(item, ok, error, *, uncertain=False):
             return api.post('/api/reminders/ack', json={'id': item['id'], 'ok': ok, 'uncertain': uncertain, 'error': error})
 
         runner = ReminderRunner(fetch=lambda: api.get('/api/reminders/due'), send=dispatch, ack=ack, log=bridge.log)
-        threading.Thread(target=runner.run, daemon=True, name='webrige-delivery').start()
+
+        def run_deliveries():
+            from uiautomation import UIAutomationInitializerInThread
+
+            with UIAutomationInitializerInThread():
+                runner.run()
+
+        threading.Thread(target=run_deliveries, daemon=True, name='webrige-delivery').start()
         return runner
 
 

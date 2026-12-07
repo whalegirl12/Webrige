@@ -118,6 +118,7 @@ class BridgeSupervisor:
         self.service, self.root, self.port = service, root, port
         self.current = None
         self.lock = threading.Lock()
+        self.last_auto_restart = float('-inf')
 
     def status(self, state, message):
         self.service.ready = state == 'running'
@@ -147,15 +148,25 @@ class BridgeSupervisor:
         for line in child.stdout:
             if line.startswith('WEBRIGE: '):
                 self.service.emit('log', stage='transport', message=line[9:].strip())
-        child.wait()
+        exit_code = child.wait()
         child.stdout.close()
         with self.lock:
             if self.current == (child, stop_file):
+                account = self.service.bridge_binding[0]
                 self.current = None
                 self.service.bind_bridge()
                 child.stdin.close()
                 stop_file.unlink(missing_ok=True)
                 if not self.service.stop.is_set():
+                    # The transport explicitly requests relaunch with exit 7.
+                    # Keep its existing delivery lease if Enter may have landed.
+                    now = time.monotonic()
+                    if (exit_code == 7 and now - self.last_auto_restart >= 300 and account
+                            and account_directory(settings_at(self.service.settings_path)) == account):
+                        self.last_auto_restart = now
+                        self.service.emit('log', stage='transport', message='微信桥接请求恢复，正在重新连接所选账号。')
+                        self._launch()
+                        return
                     self.status('stopped', '微信桥接已退出，请检查微信登录状态及诊断。')
 
     def _stop(self):

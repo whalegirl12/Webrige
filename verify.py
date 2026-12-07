@@ -18,7 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from acp_client import TurnInterrupted, desktop_launcher, find_harness, workspaces
-from conversation import ConversationService, Store, PREVIEW
+from conversation import ConversationService, Store, TurnControl, PREVIEW
 from webrige import config_for_bridge, start_http
 from media_features import choose_sticker, choose_voice, sync_voice
 from reply_format import wechat_bubbles
@@ -67,8 +67,86 @@ class HarnessDiscovery(unittest.TestCase):
         cli = archive / 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
         self.assertEqual(desktop_launcher(official), [str(official), '--expose-internals', str(cli)])
 
+    def test_dsh_authentication_errors_distinguish_api_keys_from_desktop_login(self):
+        from acp_client import acp_error_message
+
+        key_error = acp_error_message({'message': 'Credential is missing',
+                                       'data': {'provider': 'deepseek-official', 'required': 'DEEPSEEK_API_KEY'}})
+        self.assertIn('DSH 账号', key_error)
+        self.assertIn('API Key', key_error)
+        self.assertNotIn('登录状态不可用', key_error)
+        self.assertIn('DSH 账号登录状态不可用',
+                      acp_error_message({'message': 'Unauthorized', 'data': {'provider': 'deepseek-account'}}))
+        self.assertIn('当前模型在 DSH 中不可用',
+                      acp_error_message({'message': 'model_unavailable', 'data': {'provider': 'deepseek-account'}}))
+        self.assertIn('请检查其运行和网络状态',
+                      acp_error_message({'message': 'account is rate limited'}))
+
 
 class DesktopDraftVerification(unittest.TestCase):
+    def test_doubao_can_clear_an_older_owned_draft_after_recording_a_newer_one(self):
+        from desktop_client import DesktopApp, draft_fingerprint
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            desktop = DesktopApp(Path(scratch), threading.Event(), None, None, key='doubao')
+            first = 'WEBRIGE-REQUEST-001122aabbcc\n第一条任务'
+            second = 'WEBRIGE-REQUEST-abcdef012345\n第二条任务'
+            desktop.drafts.parent.mkdir(parents=True)
+            desktop.drafts.write_text(json.dumps(dict(draft_fingerprint(first), submitted=False)), encoding='utf-8')
+            self.assertTrue(desktop.remember_draft(second, submitted=True))
+            self.assertTrue(desktop.owns_draft(first.replace('\n', '\r\n')))
+            self.assertTrue(desktop.saved_draft(second)['submitted'])
+            self.assertFalse(desktop.owns_draft(first + '用户手动补写'))
+            self.assertNotIn('第一条任务', desktop.drafts.read_text(encoding='utf-8'))
+
+    @unittest.skipUnless(os.name == 'nt', 'Requires Windows COM')
+    def test_doubao_initializes_com_in_both_worker_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import Mock
+
+        from acp_client import AcpError
+        from desktop_client import DesktopApp
+        import uiautomation  # Load the library before creating either worker thread.
+
+        query = ctypes.windll.ole32.CoGetContextToken
+        query.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+        query.restype = wintypes.LONG
+
+        def status():
+            return query(ctypes.byref(ctypes.c_size_t())) & 0xffffffff
+
+        def connect():
+            self.assertEqual(status(), 0)
+            raise AcpError('本地测试停止')
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            root = Path(scratch)
+            engine = DesktopApp(root, threading.Event(), lambda *args, **kwargs: None, None, key='doubao')
+            panel = Mock(connect=Mock(side_effect=connect))
+
+            def read_models():
+                self.assertEqual(status(), 0x800401f0)
+                self.assertEqual(engine.catalog({'refreshDesktopOptions': True}, '')['message'], '本地测试停止')
+                self.assertEqual(status(), 0x800401f0)
+
+            def chat():
+                self.assertEqual(status(), 0x800401f0)
+                with self.assertRaisesRegex(AcpError, '本地测试停止'):
+                    engine.execute({}, '', lambda _: None, lambda *_: None, '测试', lambda **_: '')
+                self.assertEqual(status(), 0x800401f0)
+
+            with (
+                patch('desktop_client.installed_app', return_value=root / 'Doubao.exe'),
+                patch('desktop_client._WRG_GUI_MUTEX_NAME', 'Local\\WebrigeComTest-' + root.name),
+                patch('desktop_client.WindowsApp', return_value=panel),
+            ):
+                for task in (read_models, chat):
+                    with ThreadPoolExecutor(max_workers=1) as worker:
+                        worker.submit(task).result(timeout=4)
+            self.assertEqual(panel.connect.call_count, 2)
+
     def test_doubao_placeholder_only_counts_as_empty_in_a_marked_editor(self):
         from unittest.mock import Mock
         from acp_client import AcpError
@@ -116,8 +194,343 @@ class DesktopDraftVerification(unittest.TestCase):
                     remember.assert_called_with(prompt, submitted=True)
                 app.focus.assert_called_once_with(editor)
 
+    def test_doubao_records_draft_ownership_before_an_interrupted_paste(self):
+        from unittest.mock import Mock
+        from desktop_client import WindowsApp
+
+        app = WindowsApp.__new__(WindowsApp)
+        app.label, app.uia, app.document = '豆包', Mock(), Mock()
+        editor = Mock()
+        app.composer = Mock(return_value=(editor, None))
+        app.editor_text = Mock(return_value='')
+        token = '0aba83e029a1'
+        prompt = f'WEBRIGE-REQUEST-{token}\n本机试聊'
+        remember = Mock(return_value=True)
+
+        def interrupt(_editor, _prompt):
+            remember.assert_called_once_with(prompt)
+            raise TurnInterrupted()
+
+        app.paste = Mock(side_effect=interrupt)
+        with self.assertRaises(TurnInterrupted):
+            app.stage(prompt, token, (), lambda: True, Mock(), remember)
+        app.uia.SendKeys.assert_not_called()
+
+
+class WeChatSendVerification(unittest.TestCase):
+    def test_foreground_reply_uses_verified_editor_or_visual_fallback(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+        import uiautomation as auto
+        from uiautomation.uiautomation import _AutomationClient
+        from wechatauto import uia_driver
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules, {'engine': Mock()}):
+            sender = import_module('sender_mixin')
+            runtime = Mock(ACCOUNT={'hwnd': 42})
+            runtime.aliases_for.return_value = ['实验']
+            operation = Mock(effect_started=False)
+            editor = Mock(ControlType=auto.ControlType.EditControl)
+            with (patch('send_attempt.bind_runtime_identity', return_value=True),
+                  patch.object(auto, 'ControlFromHandle') as root,
+                  patch.object(_AutomationClient, 'instance'),
+                  patch.object(auto.Control, 'CreateControlFromElement', return_value=editor),
+                  patch.object(uia_driver, 'WeChatUIA') as driver):
+                driver.return_value.current_chat.return_value = '实验'
+                send = sender.SenderMixin.foreground_reply
+                send(runtime, '正文', '实验', 'group@chatroom', operation)
+                driver.assert_called_once_with(hwnd=42)
+                runtime._require_chat_identity.assert_called_once()
+                runtime.send_verified_uia_text.assert_called_once()
+                runtime.try_visual_reply.assert_not_called()
+                root.return_value.Element.FindFirst.return_value = None
+                send(runtime, '正文', '实验', 'group@chatroom', operation)
+                runtime.try_visual_reply.assert_called_once()
+                operation.effect_started = True
+                send(runtime, '正文', '实验', 'group@chatroom', operation)
+                runtime.try_visual_reply.assert_called_once()
+
+    def test_visual_group_title_accepts_ocr_spacing_in_member_count(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules, {'cv2': Mock(), 'numpy': Mock()}):
+            label = import_module('visual_reply').chat_title_label
+            for title in ('实 验 （ 3 ）', '实 验 ( 1 2 )', '实验(3)'):
+                self.assertEqual(label(title, 'abc@chatroom').replace(' ', ''), '实验')
+            self.assertEqual(label('实 验 （ 3 ）', 'user'), '实 验 （ 3 ）')
+            self.assertEqual(label('实验（研发）', 'abc@chatroom'), '实验（研发）')
+
+    def test_provider_search_reads_each_new_window_and_falls_back_for_old_controls(self):
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import uiautomation as auto
+        from uiautomation.uiautomation import _AutomationClient
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules, {'engine': Mock()}):
+            sender = import_module('sender_mixin')
+            first, second = Mock(ClassName='main'), Mock(ClassName='main')
+            second.Element.FindFirst.return_value = None
+            editor = Mock(ControlType=auto.ControlType.EditControl)
+            upstream = SimpleNamespace(_win=first, _chat_input=Mock())
+            with patch.object(_AutomationClient, 'instance'), patch.object(auto.Control, 'CreateControlFromElement', return_value=editor):
+                driver = sender.native_send_driver(upstream)
+                self.assertIs(driver._chat_input(), editor)
+                upstream._chat_input.assert_not_called()
+                driver._win = second
+                driver._chat_input()
+                upstream._chat_input.assert_called_once_with(second)
+                self.assertIs(upstream._win, first)
+
+    def test_visual_reply_stops_before_input_for_ambiguous_titles(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+        bridge = str(ROOT / 'transport-source/bridge')
+        # This rejection occurs before capturing any pixels. Avoid reloading
+        # native extensions when other isolated fixtures restore sys.modules.
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules, {'cv2': Mock(), 'numpy': Mock()}):
+            visual = import_module('visual_reply')
+            runtime = Mock(ACCOUNT={'hwnd': 1, 'pid': 2})
+            runtime.db.nickname_map.return_value = {'owner': 'Banan1ce', 'another': 'BananIce'}
+            with patch.object(visual, 'log'):
+                self.assertFalse(visual.send_visual(runtime, 'reply', 'Banan1ce', 'owner', Mock()))
+            runtime.force_send_foreground.assert_not_called()
+
+    def test_reply_clipboard_uses_and_releases_a_private_owner_window(self):
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules):
+            send_input = import_module('send_input')
+            state = {'owner': None, 'sequence': 1}
+            original = object()
+            pythoncom = SimpleNamespace(OleInitialize=Mock(), OleGetClipboard=Mock(return_value=original),
+                                        OleSetClipboard=Mock(), com_error=OSError)
+            windows = SimpleNamespace(CreateWindowEx=Mock(return_value=123), DestroyWindow=Mock(), error=OSError)
+            uninitialize = Mock()
+
+            def open_clipboard(hwnd):
+                state['owner'] = hwnd
+
+            def write_clipboard(_text, _kind):
+                if not state['owner']:
+                    raise OSError('Clipboard owner required')
+                state['sequence'] += 1
+
+            clipboard = SimpleNamespace(GetClipboardSequenceNumber=lambda: state['sequence'],
+                                        GetClipboardOwner=lambda: state['owner'],
+                                        OpenClipboard=Mock(side_effect=open_clipboard),
+                                        CloseClipboard=Mock(side_effect=lambda: state.update(sequence=state['sequence'] + 1)),
+                                        EmptyClipboard=Mock(), SetClipboardText=Mock(side_effect=write_clipboard),
+                                        CF_UNICODETEXT=13)
+            with patch.dict(sys.modules, {
+                'pythoncom': pythoncom, 'win32gui': windows, 'win32clipboard': clipboard,
+                'win32con': SimpleNamespace(HWND_MESSAGE=-3),
+                'ctypes': SimpleNamespace(windll=SimpleNamespace(ole32=SimpleNamespace(OleUninitialize=uninitialize))),
+            }):
+                with send_input.reply_clipboard('测试正文') as current:
+                    self.assertTrue(current())
+                    clipboard.OpenClipboard.assert_called_once_with(123)
+                pythoncom.OleSetClipboard.assert_called_once_with(original)
+                windows.DestroyWindow.assert_called_once_with(123)
+                uninitialize.assert_called_once()
+                pythoncom.OleSetClipboard.reset_mock()
+                with send_input.reply_clipboard('测试正文') as current:
+                    state['owner'] = 456
+                    self.assertFalse(current())
+                pythoncom.OleSetClipboard.assert_not_called()
+
+    def test_native_window_discovery_checks_account_ownership_without_enumerating_dlls(self):
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules):
+            module = Mock()
+            module._iter_windows.return_value = [
+                {'hwnd': 1, 'process_name': 'weixin.exe'},
+                {'hwnd': 2, 'process_name': 'weixin.exe'},
+                {'hwnd': 3, 'process_name': 'weixin-helper.exe'},
+            ]
+            module.account_window_candidates.side_effect = lambda _g, _p, handles: [(h, h + 10) for h in handles]
+            sys.modules['engine'] = SimpleNamespace(WEBRIGE_NATIVE_UIA=True, uia_boot=module)
+            account = import_module('account_mixin')
+            runtime = account.AccountMixin()
+            runtime.acct = 'test'
+            runtime.foreground_is_moments = lambda: False
+            runtime._window_account_matches = lambda pid: pid == 12
+            with patch('wechatauto.uia_driver.WeChatUIA') as probe:
+                _, _, matches = runtime._probe_wechat_windows()
+                probe.return_value._wechat_hwnds.assert_not_called()
+                probe.return_value._weixin_dll_module.assert_not_called()
+            self.assertEqual(matches, [(2, 12)])
+
+    def test_restored_window_refreshes_uia_before_input(self):
+        from contextlib import nullcontext
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules):
+            errors = import_module('send_state')
+            engine = SimpleNamespace(
+                log=Mock(), log_warn=Mock(), log_error=Mock(), safe_name=str,
+                BACKGROUND_SEND=False, WEBRIGE_UIA_ONLY=True, WEBRIGE_NATIVE_UIA=True,
+                SEND_STATE={}, time=time, _SendStateScope=lambda _: nullcontext(),
+                ChatIdentityError=errors.ChatIdentityError, DraftDirtyError=errors.DraftDirtyError,
+            )
+            sys.modules['engine'] = engine
+            sender = import_module('sender_mixin')
+            operation = import_module('send_attempt')
+
+            for restores, has_controls in ((True, True), (True, False), (False, False)):
+                with self.subTest(restores=restores, has_controls=has_controls):
+                    runtime = sender.SenderMixin()
+                    restored = False
+                    refreshed = 0
+                    uia = Mock(current_chat=Mock(return_value='测试群'), send_text=Mock(return_value=True))
+                    uia._chat_input.return_value.GetValuePattern.return_value.Value = ''
+
+                    def get_uia(refresh=False):
+                        nonlocal refreshed
+                        if restored and refresh:
+                            refreshed += 1
+                            if has_controls and refreshed >= 2:
+                                return uia
+                        return None
+
+                    def foreground(callback, *, require_foreground=False):
+                        nonlocal restored
+                        if not restores:
+                            return False
+                        self.assertTrue(require_foreground)
+                        restored = True
+                        return callback()
+
+                    runtime.db = SimpleNamespace(account='account', wxid='me')
+                    runtime.fail_streak = {}
+                    runtime.gui = SimpleNamespace(_get_uia=Mock(side_effect=get_uia))
+                    runtime.gui_lock = threading.RLock()
+                    runtime.send_lock = threading.Lock()
+                    runtime.UIA_CACHE = {'u': None}
+                    runtime.chat_paused = runtime.is_self_chat = lambda *_: False
+                    runtime.group_is_alive = runtime.account_send_allowed = lambda *_: True
+                    runtime.send_policy_allows = runtime.sticker_quarantine_allows = lambda *_: True
+                    runtime.wechat_window_alive = lambda: True
+                    runtime.aliases_for = lambda _target, name: [name]
+                    runtime.ui_chat_name = lambda _target, name: name
+                    runtime.bind_gui_window = Mock()
+                    runtime._require_chat_identity = Mock()
+                    runtime.force_send_foreground = foreground
+                    runtime.with_window_on_top = lambda callback: callback()
+                    runtime.snapshot_win_state = lambda: {'hwnd': 100, 'fg': 100 if restored else 200}
+                    runtime.send_verified_uia_text = lambda u, text, who, username, aliases, turn: turn.opaque(
+                        'fixture_submit', lambda: u.send_text(text))
+                    with patch.object(sender, '_WrgGuiMutex', side_effect=lambda _: nullcontext(SimpleNamespace(handle=1))), patch.object(
+                            sender, 'native_send_driver', side_effect=lambda u: u):
+                        self.assertEqual(runtime.send_text('测试回复', '测试群', 'test@chatroom'), has_controls)
+                    if has_controls:
+                        uia.send_text.assert_called_once_with('测试回复')
+                        runtime._require_chat_identity.assert_called_once()
+                    else:
+                        uia.send_text.assert_not_called()
+                        self.assertEqual(operation.last_result().reason,
+                                         'uia_unavailable' if restores else 'uia_foreground_unavailable')
+
+    def test_native_uia_pastes_only_into_the_verified_chat_and_submits_after_readback(self):
+        from contextlib import nullcontext
+        from importlib import import_module
+        from types import SimpleNamespace
+        from unittest.mock import Mock, call
+
+        from wechatauto.uia_driver import WeChatUIA
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules):
+            errors = import_module('send_state')
+            sys.modules['engine'] = SimpleNamespace(time=SimpleNamespace(sleep=Mock()),
+                                                   DraftDirtyError=errors.DraftDirtyError)
+            sender = import_module('sender_mixin')
+            send_input = import_module('send_input')
+            operation = import_module('send_attempt')
+            text = '测试回包'
+            for result in ('match', 'mismatch', 'focus_changed', 'click_focus', 'covered', 'click_ignored'):
+                with self.subTest(result=result):
+                    runtime = sender.SenderMixin()
+                    runtime.ACCOUNT = {'hwnd': 100}
+                    runtime.snapshot_win_state = lambda: {'hwnd': 100, 'fg': 100}
+                    runtime.account_send_allowed = runtime.send_policy_allows = lambda *_: True
+                    runtime._require_chat_identity = Mock()
+                    editor = Mock(GetRuntimeId=Mock(return_value=[1]), GetParentControl=Mock(return_value=None))
+                    wrong_editor = Mock(GetRuntimeId=Mock(return_value=[2]), GetParentControl=Mock(return_value=None))
+                    value = SimpleNamespace(Value='')
+                    editor.GetValuePattern.return_value = value
+                    uia = Mock(_chat_input=Mock(return_value=editor))
+                    needs_click = result in ('click_focus', 'covered', 'click_ignored')
+                    focus = wrong_editor if needs_click else editor
+                    editor.BoundingRectangle = SimpleNamespace(left=4, top=6, right=24, bottom=34,
+                                                               width=lambda: 20, height=lambda: 28)
+
+                    def click(*args, **kwargs):
+                        nonlocal focus
+                        if result == 'click_focus':
+                            focus = editor
+
+                    def keys(pressed, **_):
+                        nonlocal focus
+                        if pressed == '{Ctrl}v':
+                            value.Value = '不同的正文' if result == 'mismatch' else text
+                            if result == 'focus_changed':
+                                focus = wrong_editor
+                    auto = SimpleNamespace(GetFocusedControl=lambda: focus, SendKeys=Mock(side_effect=keys),
+                                           Click=Mock(side_effect=click),
+                                           ControlFromPoint=lambda x, y: wrong_editor if result == 'covered' else editor)
+                    editor.SendKeys.side_effect = auto.SendKeys
+                    turn = operation.SendOperation()
+                    turn.reserve('uia')
+                    with patch.dict(sys.modules, {'uiautomation': auto}), patch.object(
+                            send_input, 'reply_clipboard', return_value=nullcontext(lambda: True)):
+                        runtime.send_verified_uia_text(uia, text, '测试群', 'test@chatroom', ['测试群'], turn)
+                    if result in ('covered', 'click_ignored'):
+                        auto.SendKeys.assert_not_called()
+                        self.assertEqual(turn.result.reason, 'uia_editor_focus_unavailable')
+                        self.assertFalse(turn.effect_started)
+                    if result in ('click_focus', 'click_ignored'):
+                        auto.Click.assert_called_once_with(14, 20, waitTime=0.05)
+                    else:
+                        auto.Click.assert_not_called()
+                    if result in ('covered', 'click_ignored'):
+                        continue
+                    expected = [call('{Ctrl}v', waitTime=0.05)]
+                    if result in ('match', 'click_focus'):
+                        expected.append(call('{Enter}', waitTime=0.05))
+                    self.assertEqual(auto.SendKeys.call_args_list, expected)
+                    self.assertEqual(turn.result.status, 'submitted' if len(expected) == 2 else 'uncertain')
+
 
 class SessionBindingVerification(unittest.TestCase):
+    def test_upgrade_cancels_old_unsent_deliveries_with_unknown_scope(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            filename = Path(scratch) / 'sessions.sqlite3'
+            with sqlite3.connect(filename) as old:
+                old.execute('CREATE TABLE deliveries (id INTEGER PRIMARY KEY, turn INTEGER, account TEXT, '
+                            'chat TEXT, body TEXT, state TEXT, purpose TEXT)')
+                old.execute("INSERT INTO deliveries VALUES(1,1,'account','group@chatroom','test','queued','reply')")
+                old.execute("INSERT INTO deliveries VALUES(2,1,'account','group@chatroom','','sent','reply')")
+            old.close()
+            store = Store(filename)
+            try:
+                self.assertEqual(store.delivery_status(1), 'cancelled')
+                self.assertEqual(store.delivery_status(2), 'sent')
+            finally:
+                store.close()
+
     def test_store_migrates_and_scopes_native_bindings_to_each_chat(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
             filename = Path(scratch) / 'sessions.sqlite3'
@@ -153,6 +566,43 @@ class SessionBindingVerification(unittest.TestCase):
                 self.assertIsNone(store.get_session({'account': 'account-a', 'chat': 'group-a@chatroom'}, 'doubao:scope'))
                 self.assertEqual(store.get_session({'account': 'account-b', 'chat': 'group-a@chatroom'}, 'doubao:scope'),
                                  'account-b:group-a@chatroom:doubao')
+            finally:
+                store.close()
+
+    def test_reconnect_keeps_history_other_engines_and_other_chats(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            root = Path(scratch)
+            store = Store(root / 'sessions.sqlite3')
+            try:
+                settings = root / 'settings.json'
+                settings.write_text(json.dumps({
+                    'wechatAccount': 'account-a', 'engine': 'doubao',
+                    'routes': [{'account': 'account-a', 'id': 'group@chatroom'}],
+                }), encoding='utf-8')
+                service = ConversationService('test', settings, store, lambda *args, **kwargs: None)
+                store.add('account-a', 'group@chatroom', 'message', 'sender', '以前的消息')
+                row = store.next('account-a')
+                store.add('account-b', row['chat'], 'message', 'sender', '另一个账号')
+                same_other_account = store.next('account-b')
+                store.add('account-a', 'another-group@chatroom', 'message', 'sender', '另一个群')
+                other_chat = store.next('account-a')
+                for chat in (row, same_other_account, other_chat):
+                    store.keep_session(chat, 'doubao:scope', 'existing-doubao')
+                    store.keep_session(chat, 'codex:scope', 'existing-codex')
+                control = TurnControl(row['id'], service.turn_lock, ('account-a', row['chat']))
+                service.turn_control = control
+                reset = {'type': 'reconnect', 'chat': row['chat'], 'account': 'account-a'}
+                service.desktop(reset)
+                self.assertEqual(store.get_session(row, 'doubao:scope'), 'existing-doubao')
+                store.finish(row, '以前的回复', 'completed')
+                service.turn_control = None
+
+                service.desktop(reset)
+                self.assertIsNone(store.get_session(row, 'doubao:scope'))
+                self.assertEqual(store.get_session(row, 'codex:scope'), 'existing-codex')
+                self.assertEqual(store.get_session(same_other_account, 'doubao:scope'), 'existing-doubao')
+                self.assertEqual(store.get_session(other_chat, 'doubao:scope'), 'existing-doubao')
+                self.assertEqual(store.history('account-a', row['chat'])[0]['reply'], '以前的回复')
             finally:
                 store.close()
 
@@ -369,6 +819,19 @@ class Verification(unittest.TestCase):
         self.assertNotIn(secret, ''.join(texts))
         self.assertIn('failed', ''.join(texts))
 
+    def test_diagnostics_uses_the_selected_desktop_engine(self):
+        from diagnostics import snapshot
+
+        for engine, label, exists in (('doubao', '豆包', True), ('workbuddy', 'WorkBuddy', False)):
+            with self.subTest(engine=engine), patch('diagnostics.installed_app', return_value=exists) as detect:
+                report = snapshot(self.directory, self.directory, {'engine': engine}, {}, None, False, 0, 7000)
+                checks = {row['name']: row for row in report['items']}
+                detect.assert_called_once_with(engine)
+                self.assertIs(checks['模型引擎']['ok'], exists)
+                self.assertIn(label, checks['模型引擎']['detail'])
+                self.assertIs(checks['模型账号']['ok'], None if exists else False)
+                self.assertIn(label, checks['模型账号']['detail'])
+
     def test_account_discovery_includes_logged_in_profiles_in_different_roots(self):
         from wechat_accounts import discover
 
@@ -407,6 +870,16 @@ class Verification(unittest.TestCase):
         self.request('/api/reminders/ack', {'id': second['id'], 'uncertain': True})
         self.assertEqual(self.request('/api/reminders/due')['items'], [])
 
+    def test_unavailable_wechat_controls_report_why_generated_reply_was_not_sent(self):
+        self.harness.action = lambda _: '第一句。\n\n第二句。'
+        self.incoming()
+        first = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.request('/api/reminders/ack', {'id': first['id'], 'ok': False, 'error': 'uia_unavailable'})
+        self.assertEqual(self.store.delivery_status(first['id']), 'failed')
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+        self.assertTrue(any('回复已生成，但读不到绑定微信窗口的发送控件' in event.get('message', '')
+                            for _, event in self.events))
+
     def test_reply_bubbles_keep_urls_and_structured_output_intact(self):
         text = '主频是 3.20 GHz。链接 https://example.test/a?x=1&y=2\n\n好了！'
         self.assertEqual(wechat_bubbles(text), ['主频是 3.20 GHz。', '链接 https://example.test/a?x=1&y=2', '好了！'])
@@ -439,14 +912,124 @@ class Verification(unittest.TestCase):
         self.assertEqual(self.harness.turns[0][2], self.harness.turns[1][2])
         self.assertEqual(self.request('/api/reminders/due')['items'], [])
 
+    def test_unexpected_engine_response_only_fails_one_turn(self):
+        def respond(text, _control):
+            if text == '第一条':
+                raise KeyError('unexpected response field')
+
+        self.harness.before_answer = respond
+        self.harness.action = lambda _: '下一条成功'
+        self.service.desktop({'type': 'preview', 'text': '第一条'})
+        self.service.desktop({'type': 'preview', 'text': '第二条'})
+        history = self.until(lambda: [
+            row for row in self.store.history('local', PREVIEW) if row['state'] == 'completed'
+        ])
+        self.assertEqual(history[0]['reply'], '下一条成功')
+        rows = self.store.history('local', PREVIEW)
+        self.assertEqual([row['state'] for row in rows], ['failed', 'completed'])
+        self.assertNotIn('unexpected response field', rows[0]['reply'])
+
+    def test_scope_change_discards_an_inflight_reply_and_clears_running_state(self):
+        group = 'group@chatroom'
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        rule = options['routes'][1]
+        rule['capability'] = 'attachments'
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        started, resume = threading.Event(), threading.Event()
+
+        def reply(_text, control):
+            started.set()
+            resume.wait(4)
+            self.assertFalse(control.authorized())
+
+        self.harness.before_answer = reply
+        self.incoming(chat_id=group, at_me=True, text='帮我看一下')
+        try:
+            self.assertTrue(started.wait(4))
+            rule['capability'] = 'chat'
+            self.settings.write_text(json.dumps(options), encoding='utf-8')
+        finally:
+            resume.set()
+        self.until(lambda: self.store.history(self.account, group)[0]['state'] == 'cancelled')
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+
+        def interrupt(_text, _control):
+            raise TurnInterrupted()
+
+        self.harness.before_answer = interrupt
+        self.incoming(chat_id=group, at_me=True, text='再问一次', msg_id='second')
+        self.until(lambda: len(self.store.history(self.account, group)) == 2
+                   and self.store.history(self.account, group)[1]['state'] == 'cancelled')
+
+    def test_delivery_checks_original_scope_when_leased_and_before_sending(self):
+        self.harness.action = lambda _: '第一句。\n\n第二句。'
+        self.incoming()
+        leased = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertTrue(self.request('/api/reminders/permission', {'id': leased['id']})['ok'])
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        options['routes'][0]['capability'] = 'chat'
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        self.assertFalse(self.request('/api/reminders/permission', {'id': leased['id']})['ok'])
+        # The remaining queued bubble keeps the original scope too.
+        self.request('/api/reminders/ack', {'id': leased['id'], 'ok': True})
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+
+    def test_each_engine_sends_one_clean_failure_notice_to_the_original_group(self):
+        from acp_client import AcpError
+
+        def fail(_):
+            raise AcpError('local detail')
+
+        self.harness.action = fail
+        group = 'group@chatroom'
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        for engine in ('deepseek', 'codex', 'doubao', 'workbuddy'):
+            with self.subTest(engine=engine):
+                options['engine'] = engine
+                self.settings.write_text(json.dumps(options), encoding='utf-8')
+                self.incoming(chat_id=group, at_me=True, text='来试一下', msg_id=engine)
+                notice = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+                self.assertEqual((notice['wxid'], notice['delivery']), (group, 'engine_feedback'))
+                self.assertNotIn('local detail', notice['text'])
+                self.request('/api/reminders/ack', {'id': notice['id'], 'ok': True})
+                self.assertEqual(self.request('/api/reminders/due')['items'], [])
+                row = self.store.history(self.account, group)[-1]
+                self.assertEqual((row['state'], row['reply']), ('failed', 'local detail'))
+
     def test_consecutive_messages_merge_and_group_senders_stay_separate(self):
         group = 'group@chatroom'
         self.incoming(chat_id=group, sender_id='speaker-1', text='一', at_me=True)
-        self.incoming(chat_id=group, sender_id='speaker-1', text='二', at_me=False, msg_id='message-2')
+        self.incoming(chat_id=group, sender_id='speaker-1', text='闲聊也忽略', at_me=False, msg_id='message-ambient')
+        self.incoming(chat_id=group, sender_id='speaker-1', text='二', at_me=True, msg_id='message-2')
         self.incoming(chat_id=group, sender_id='speaker-2', text='忽略', at_me=False, msg_id='message-ignored')
         self.incoming(chat_id=group, sender_id='speaker-2', text='三', at_me=True, msg_id='message-3')
         self.until(lambda: len(self.harness.turns) == 2)
         self.assertEqual([item[0] for item in self.harness.turns], ['一\n二', '三'])
+
+    def test_bare_group_mention_arms_one_followup_by_the_same_member(self):
+        group = 'group@chatroom'
+        self.incoming(chat_id=group, sender_id='speaker-1', text='@山桃', at_me=True)
+        self.incoming(chat_id=group, sender_id='speaker-2', text='路过', msg_id='bystander')
+        self.incoming(chat_id=group, sender_id='speaker-1', text='真正的问题', msg_id='question')
+        self.incoming(chat_id=group, sender_id='speaker-1', text='随便聊聊', msg_id='ambient')
+        reply = self.until(lambda: self.request('/api/reminders/due')['items'])[0]
+        self.assertIn('真正的问题', reply['text'])
+        self.assertEqual([item[0] for item in self.harness.turns], ['真正的问题'])
+
+    def test_group_mode_change_discards_queued_ambient_messages_and_replies(self):
+        group = 'group@chatroom'
+        options = json.loads(self.settings.read_text(encoding='utf-8'))
+        rule = options['routes'][1]
+        rule['mode'] = 'auto'
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        self.incoming(chat_id=group, text='群成员闲聊')
+        self.until(lambda: self.store.history(self.account, group)[0]['state'] == 'completed')
+        self.incoming(chat_id=group, text='更多闲聊', msg_id='next')
+        rule['mode'] = 'at'
+        self.settings.write_text(json.dumps(options), encoding='utf-8')
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+        self.until(lambda: self.store.history(self.account, group)[1]['state'] == 'cancelled')
+        self.assertEqual(len(self.harness.turns), 1)
 
     def test_pat_event_queues_one_private_pat_when_enabled(self):
         options = json.loads(self.settings.read_text(encoding='utf-8'))
@@ -964,6 +1547,59 @@ class Verification(unittest.TestCase):
         self.assertFalse(self.request('/api/reminders/permission', {'id': second['id']})['ok'])
         self.request('/api/reminders/ack', {'id': second['id'], 'ok': False})
 
+    def test_wechat_delivery_worker_initializes_com_before_sending(self):
+        stage = Path(os.environ.get('WEBRIGE_TEST_STAGE', ROOT / 'stage'))
+        if not (stage / 'bridge_entry.py').exists():
+            self.skipTest('Requires the staged Windows transport')
+        (self.directory / 'config.json').write_text(json.dumps(config_for_bridge({}, 'test-token')), encoding='utf-8')
+        code = """
+import ctypes
+import sys
+import threading
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, '.')
+import bridge_entry
+import uiautomation
+
+called = threading.Event()
+statuses = []
+def check_com():
+    statuses.append(ctypes.windll.ole32.CoGetContextToken(ctypes.byref(ctypes.c_size_t())))
+    called.set()
+
+runtime = bridge_entry.WebrigeBridge.__new__(bridge_entry.WebrigeBridge)
+runtime.bot_url = 'http://127.0.0.1:1/webhook/wechat'
+runtime.token = 'test-token'
+with patch('reminder_watch.ReminderRunner', return_value=Mock(run=check_com)):
+    runtime.start_reminder_watch()
+    assert called.wait(5)
+assert statuses == [0], statuses
+"""
+        subprocess.run([str(stage / 'python/python.exe'), '-B', '-c', code], cwd=stage,
+                       env=dict(os.environ, WEBRIGE_BRIDGE_DATA=str(self.directory)), check=True, timeout=20)
+
+    def test_bridge_recovers_once_on_requested_restart_and_respects_detach(self):
+        from unittest.mock import Mock
+        from webrige import BridgeSupervisor
+
+        supervisor = BridgeSupervisor(self.service, self.directory, self.http.server_port)
+        marker = self.directory / 'test-bridge-stop'
+        child = Mock(stdout=Mock(__iter__=lambda _: iter(())))
+        child.wait.return_value = 7
+        account = self.service.bridge_binding[0]
+        self.assertTrue(account)
+        with patch.object(supervisor, '_launch') as launch:
+            for _ in range(2):
+                self.service.bind_bridge(account, 'test')
+                supervisor.current = (child, marker)
+                supervisor._watch(child, marker)
+            launch.assert_called_once_with()
+            supervisor.last_auto_restart = float('-inf')
+            self.service.bind_bridge(account, 'test')
+            supervisor._watch(child, marker)
+            launch.assert_called_once_with()
+
     def test_bridge_can_stop_and_restart_without_stopping_the_kernel(self):
         from unittest.mock import patch
         from webrige import BridgeSupervisor
@@ -1062,10 +1698,14 @@ class Verification(unittest.TestCase):
         items = [{'path': str(self.directory / 'photo.png'), 'name': '微信图片.png',
                   'mime': 'image/png', 'inline_only': True},
                  {'path': str(self.directory / 'private.txt'), 'name': 'private.txt', 'mime': 'text/plain'}]
-        with patch('desktop_client.WindowsApp', return_value=panel), \
-                patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
-                patch('desktop_client.secrets.token_hex', return_value=token), \
-                patch('desktop_client._wrg_acquire_gui', return_value=None), patch('desktop_client.time.sleep'):
+        with (
+            patch('desktop_client.WindowsApp', return_value=panel),
+            patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'),
+            patch('desktop_client.secrets.token_hex', return_value=token),
+            patch('desktop_client._wrg_acquire_gui', return_value=1),
+            patch('desktop_client._wrg_release_gui'),
+            patch('desktop_client.time.sleep'),
+        ):
             self.assertEqual(engine.execute({'capability': 'chat', 'taskOutput': str(self.directory)}, '',
                                             bindings.get, save, '看看图片并发回', lambda **_: '', attachments=items), '收到图片')
             self.assertEqual(engine.execute({'capability': 'chat'}, '', bindings.get, save,
@@ -1091,10 +1731,18 @@ class Verification(unittest.TestCase):
         panel.texts.return_value = ['WEBRIGE-REQUEST-001122aabbcc']
         clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 200]), sleep=Mock())
         remember = Mock()
-        with patch('desktop_client.WindowsApp', return_value=panel), \
-                patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
-                patch('desktop_client.secrets.token_hex', return_value='001122aabbcc'), \
-                patch('desktop_client._wrg_acquire_gui', return_value=None), patch('desktop_client.time', clock):
+        with (
+            patch('desktop_client.WindowsApp', return_value=panel),
+            patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'),
+            patch('desktop_client.secrets.token_hex', return_value='001122aabbcc'),
+            patch('desktop_client._wrg_acquire_gui', side_effect=[None, 1]),
+            patch('desktop_client._wrg_release_gui'),
+            patch('desktop_client.time', clock),
+        ):
+            with self.assertRaisesRegex(AcpError, '正在操作窗口'):
+                engine.execute({'capability': 'attachments'}, '', lambda _: None, remember, '改图', lambda **_: '')
+            panel.connect.assert_not_called()
+            remember.assert_not_called()
             with self.assertRaisesRegex(AcpError, '未取得'):
                 engine.execute({'capability': 'attachments'}, '', lambda _: None, remember, '改图', lambda **_: '')
         self.assertEqual(json.loads(remember.call_args.args[1])['target'], 'conversation_22')

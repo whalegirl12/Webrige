@@ -54,6 +54,7 @@ class EngineRouter:
                               text, context, attachments=attachments, control=control)
 
     def close(self):
-        if self.current is not None:
-            self.current.close()
+        current = self.current
         self.current, self.key = None, ''
+        if current is not None:
+            current.close()

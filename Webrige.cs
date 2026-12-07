@@ -104,6 +104,7 @@ internal sealed partial class WorkspaceWindow : Window
     private string bridgeState = "stopped";
     private string engineStatus = "待启动";
     private string historyChat = "";
+    private TextBlock sessionNotice;
     private TextBlock bridgeValue, engineValue, accountStatus, uiaStatus;
     private ScrollViewer conversationScroll;
     private StackPanel conversationPanel;
@@ -930,7 +931,8 @@ internal sealed partial class WorkspaceWindow : Window
             string id = Text(captured, "id");
             string name = Text(captured, "name", "微信会话");
             bool enabled = !Object.Equals(Value(captured, "enabled"), false);
-            var mode = Text(captured, "mode") == "at" ? "群聊 · @ 回复" : id.EndsWith("@chatroom") ? "群聊 · 自动回复" : "私聊 · 自动回复";
+            bool isGroup = id.EndsWith("@chatroom");
+            var mode = isGroup ? "群聊" : "私聊 · 自动回复";
             bool isOwner = !id.EndsWith("@chatroom") && id == Text(CurrentApprover(), "id");
             var details = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
             var buttons = Row(Action(enabled ? "暂停" : "恢复", delegate
@@ -956,6 +958,21 @@ internal sealed partial class WorkspaceWindow : Window
                 Save();
             };
             var information = Column(Label(name, 14, true), Label(enabled ? mode : "已暂停", 12, false, "#52686B"), Gap(5));
+            if (isGroup)
+            {
+                var replyMode = new ComboBox { ItemsSource = new[] { "被 @ 时回复", "收到消息就回复" },
+                    SelectedIndex = Text(captured, "mode", "at") == "at" ? 0 : 1 };
+                replyMode.SelectionChanged += delegate
+                {
+                    var all = Routes();
+                    var current = all.FirstOrDefault(row => Text(row, "id") == id && Text(row, "account") == SelectedAccountId);
+                    if (current == null) return;
+                    current["mode"] = replyMode.SelectedIndex == 0 ? "at" : "auto";
+                    settings["routes"] = all;
+                    Save();
+                };
+                information.Children.Add(replyMode);
+            }
             information.Children.Add(isOwner ? (UIElement)Label("主人私聊", 12, true, "#0F665C") : permission);
             details.Children.Add(information);
             entries.Children.Add(details);
@@ -1022,7 +1039,14 @@ internal sealed partial class WorkspaceWindow : Window
         foreach (var route in AccountRoutes()) choices.Items.Add(new ComboBoxItem { Content = Text(route, "name", "微信会话"), Tag = Text(route, "id") });
         choices.SelectedItem = choices.Items.Cast<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == historyChat) ?? choices.Items[0];
         historyChat = (string)((ComboBoxItem)choices.SelectedItem).Tag;
-        var panel = Column(choices, Gap(14), ConversationArea(288));
+        sessionNotice = Label("", 12, false, "#52686B");
+        var panel = Column(choices, Gap(8), Row(Action("重连引擎会话", delegate
+        {
+            if (Send(Record("type", "reconnect", "chat", historyChat, "account",
+                            historyChat == PreviewId ? "local" : SelectedAccountId)))
+                sessionNotice.Text = "正在重连这条聊天…";
+            else sessionNotice.Text = "本地内核当前不可用。";
+        })), sessionNotice, Gap(8), ConversationArea(288));
         page.Children.Add(Card(panel));
         var memories = Value(settings, "accountMemory") as Dictionary<string, object> ?? new Dictionary<string, object>();
         var legacy = Value(settings, "memory") as Dictionary<string, object>;
@@ -1037,6 +1061,7 @@ internal sealed partial class WorkspaceWindow : Window
         choices.SelectionChanged += delegate
         {
             historyChat = ((ComboBoxItem)choices.SelectedItem).Tag as string;
+            sessionNotice.Text = "";
             notes.Text = readNote(historyChat);
             RenderHistory(historyChat);
             Send(Record("type", "history", "chat", historyChat), false);
@@ -1380,6 +1405,13 @@ internal sealed partial class WorkspaceWindow : Window
                     if (Text(item, "account") != (chat == PreviewId ? "local" : SelectedAccountId)) break;
                     histories[chat] = Items(Value(item, "items"));
                     if ((currentPage == "home" && chat == PreviewId) || (currentPage == "history" && chat == historyChat)) RenderHistory(chat);
+                    break;
+                case "session_reset":
+                    string resetNote = Text(item, "message");
+                    Log(resetNote);
+                    if (currentPage == "history" && sessionNotice != null && Text(item, "chat") == historyChat &&
+                        Text(item, "account") == (historyChat == PreviewId ? "local" : SelectedAccountId))
+                        sessionNotice.Text = resetNote;
                     break;
                 case "error":
                     engineStatus = "等待检查"; Status();
