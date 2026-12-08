@@ -235,7 +235,7 @@ internal sealed partial class WorkspaceWindow
         catch (Exception) { Log("无法导出人设。"); }
     }
 
-    private void ImportPersonaPresets()
+    private void ImportPersonaPresets(System.Action reloadPresets)
     {
         var dialog = new Microsoft.Win32.OpenFileDialog { Multiselect = true, Filter = "提示词和人设|*.json;*.txt;*.md;*.zip" };
         if (dialog.ShowDialog(this) != true) return;
@@ -288,8 +288,16 @@ internal sealed partial class WorkspaceWindow
         }
         if (added > 0)
         {
+            object previous;
+            bool hadPresets = settings.TryGetValue("savedPersonas", out previous);
             settings["savedPersonas"] = existing;
-            if (Save()) { Navigate("persona"); MessageBox.Show(this, "已导入 " + added + " 个预设。可在「从预设载入」里选用。", "导入人设"); }
+            if (Save())
+            {
+                reloadPresets();
+                MessageBox.Show(this, "已导入 " + added + " 个预设。可在「从预设载入」里选用。", "导入人设");
+            }
+            else if (hadPresets) settings["savedPersonas"] = previous;
+            else settings.Remove("savedPersonas");
         }
         else MessageBox.Show(this, "没有读到可用的人设或提示词。", "导入人设");
     }

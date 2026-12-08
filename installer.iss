@@ -5,8 +5,8 @@
 [Setup]
 AppId={{6FC1C8AC-DD8B-445D-8F32-F75F11A322B0}
 AppName=Webrige
-AppVersion=0.5.6
-AppPublisher=Banan1cee
+AppVersion=1.0
+AppPublisher=whalegirl12
 DefaultDirName={localappdata}\Programs\Webrige
 DisableDirPage=no
 DisableProgramGroupPage=yes
@@ -19,7 +19,7 @@ Compression=lzma2/fast
 SolidCompression=yes
 SetupIconFile=Webrige.ico
 UninstallDisplayIcon={app}\Webrige.exe
-OutputBaseFilename=Webrige-0.5.6-Setup-x64
+OutputBaseFilename=Webrige-1.0-Setup-x64
 CloseApplications=yes
 RestartApplications=no
 
@@ -27,7 +27,7 @@ RestartApplications=no
 Name: "chinesesimp"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
 
 [Files]
-Source: "{#StageRoot}\*"; DestDir: "{app}"; Excludes: "\data,*\__pycache__\*,*.pyc"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageRoot}\*"; DestDir: "{app}"; Excludes: "\data,\state,\wechatauto_logs,*\__pycache__\*,*.pyc"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
 Type: files; Name: "{app}\qwen_client.py"

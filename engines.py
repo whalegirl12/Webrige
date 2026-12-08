@@ -46,6 +46,13 @@ class EngineRouter:
     def workspace(self, settings):
         return self.engine(settings).workspace(settings)
 
+    def prewarm(self, settings, system=''):
+        """引擎空转预热：DSH/Codex 先把进程拉起来；桌面引擎没有常驻进程，不碰用户窗口。"""
+        engine = self.engine(settings)
+        warm = getattr(engine, 'prewarm', None)
+        if warm is not None:
+            warm(settings, system)
+
     def execute(self, settings, system, previous, remember, text, context, attachments=(), control=None):
         engine = self.engine(settings)
         key = self.key

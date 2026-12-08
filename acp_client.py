@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -15,6 +16,20 @@ import time
 
 IMAGE_FORMATS = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
 INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+
+# 模型「说要去查」却没调用任何工具时，用户会一直等。只抓明确的承诺句，
+# 闲聊里的「我在看月亮」这类不能误判（宁可漏，不可误触发一轮重跑）。
+PROMISE = re.compile(
+    r'(?:我|让我|等我|等会|等下)[^。！？\n]{0,6}(?:去|来)[^。！？\n]{0,3}(?:查|搜|看|确认|核实|找)'
+    r'|(?:我这就|马上|立刻|现在就|稍后|待会|等会儿)[^。！？\n]{0,8}(?:查|搜|看|确认|核实|找|去|给你|告诉你)'
+    r'|(?:查|搜)(?:一下|一查|一搜)?[^。！？\n]{0,4}(?:再|然后)[^。！？\n]{0,6}(?:给你|告诉你|回你|回复你)'
+    r'|(?:查|搜)(?:一下|一查|一搜)?[^。！？\n]{0,4}(?:再|后|完)[^。！？\n]{0,4}(?:告诉|说|回)(?:你|您)'
+    r'|请?稍等|稍等一下|等我一下|等我一会儿|马上回来'
+)
+PROMISE_NOTE = (
+    '你上一条回复承诺要去查/让用户稍等，但本轮没有调用任何工具，用户不会再收到后续消息。'
+    '现在立刻用本轮可用的工具完成（例如 web_search 查资料、computer_info 看本机），然后在同一条回复里给出结果；'
+    '如果确实做不到，就直接说明做不到，不要再说「稍等」「我去查」「随后告诉你」。')
 
 
 def selected_model(value):
@@ -158,6 +173,21 @@ class SessionResumeError(AcpError):
     """A saved session could not be resumed."""
 
 
+class MissingSessionError(SessionResumeError):
+    """The engine explicitly reported that the saved session no longer exists."""
+
+
+def session_missing(error):
+    data = error.get('data')
+    if isinstance(data, dict) and data.get('code') in ('session_not_found', 'session_expired'):
+        return True
+    message = str(error.get('message') or '').strip().casefold()
+    return bool(re.fullmatch(
+        r'(?:unknown session|no such session)(?::\s*\S+)?'
+        r'|session(?:\s+[\w.-]+)?\s+(?:not found|does not exist|(?:has )?expired)(?::\s*\S+)?[.!]?',
+        message))
+
+
 class TurnInterrupted(Exception):
     """A newer message has replaced a reply that has not been sent."""
 
@@ -186,6 +216,8 @@ def acp_error_message(error):
                 '或在 DSH 配置此 API Key。')
     if 'model_unavailable' in detail or 'model unavailable' in detail:
         return '当前模型在 DSH 中不可用，请刷新「模型与推理」并选择可用的模型。'
+    if 'transport' in detail or 'econn' in detail or 'network' in detail or 'socket' in detail:
+        return 'DSH 账号服务连接失败（网络或服务端波动），这条没有发出去，请稍后重试。'
     if credential_error:
         if 'deepseek-account' in detail or any(term in detail for term in ('sign-in', 'sign in', 'log in', 'logged in')):
             return 'DSH 账号登录状态不可用，请在 DSH Desktop 确认登录后重试。'
@@ -207,6 +239,8 @@ class AcpClient:
         self.sequence = 0
         self.answers = []
         self.tool_calls = {}
+        self.turn_tools = 0
+        self.last_tools = 0
         self.active_session = None
         self.control = None
         self.inline_images = False
@@ -267,6 +301,8 @@ class AcpClient:
                 self.handle(frame)
             elif frame.get('id') == sequence:
                 if error := frame.get('error'):
+                    if method == 'session/resume' and isinstance(error, dict) and session_missing(error):
+                        raise MissingSessionError('DeepSeek Harness 的原会话已失效。')
                     raise AcpError(acp_error_message(error))
                 return frame.get('result') or {}
         raise AcpError('已停止。')
@@ -293,6 +329,7 @@ class AcpClient:
             if content.get('type') == 'text' and isinstance(content.get('text'), str):
                 self.answers.append(content['text'])
         elif update.get('sessionUpdate') == 'tool_call':
+            self.turn_tools += 1
             title = str(update.get('title') or '').casefold()
             if self.control and update.get('kind') not in {'read', 'search', 'fetch', 'think'} and not any(
                     title == name or title.endswith('__' + name) for name in ('ocr', 'computer_info', 'read', 'glob', 'grep')):
@@ -309,8 +346,10 @@ class AcpClient:
         self.control = control
         self.answers = []
         self.tool_calls.clear()
+        self.turn_tools = 0
         try:
             done = self.call('session/prompt', {'sessionId': identifier, 'prompt': parts}, timeout=300)
+            self.last_tools = self.turn_tools
             result = ''.join(self.answers).strip()
             if not result:
                 raise AcpError('Harness 没有返回可发送的回复。')
@@ -352,6 +391,11 @@ class Harness:
         self.client = None
         self.signature = ''
         self.loaded = {}
+        self.ensure_lock = threading.Lock()
+
+    def prewarm(self, settings, system=''):
+        """空闲时先把 ACP 服务进程拉起来，第一条消息就不用再等冷启动。"""
+        self.ensure(settings, system or '')
 
     def workspace(self, settings):
         workspace = settings.get('workspace', '')
@@ -367,6 +411,10 @@ class Harness:
         return selected if provider == self.provider else (settings.get('model', '') or 'deepseek-v4-flash')
 
     def ensure(self, settings, system):
+        with self.ensure_lock:
+            return self._ensure_locked(settings, system)
+
+    def _ensure_locked(self, settings, system):
         executable = find_harness(settings.get('harness', ''))
         if not executable:
             raise AcpError('未找到可用的 DeepSeek Harness 或 DSH Desktop。可在「模型与推理 → 高级设置」选择引擎程序。')
@@ -374,9 +422,11 @@ class Harness:
         model = self.configured_model(settings)
         mode = 'read-only' if settings.get('permission') == 'read-only' else 'workspace-write'
         scope = settings.get('capability', 'owner')
-        stamp = hashlib.sha256(json.dumps([executable, workspace, system, settings.get('persona'), self.provider, model, mode, scope],
+        binding_text = getattr(system, 'binding_text', system)
+        stamp = hashlib.sha256(json.dumps([executable, workspace, binding_text, settings.get('persona'), self.provider, model, mode, scope],
                                          ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
-        if self.client and self.signature == stamp and self.client.child.poll() is None:
+        signature = (stamp, system)
+        if self.client and self.signature == signature and self.client.child.poll() is None:
             return workspace, stamp
         self.close()
         patch = self.state / 'webrige-harness.json'
@@ -402,7 +452,7 @@ class Harness:
         self.client = AcpClient(process, self.stopping, self.on_event, self.permissions)
         try:
             initialized = self.client.call('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
-                                                          'clientInfo': {'name': 'Webrige', 'version': '0.5.6'}})
+                                                          'clientInfo': {'name': 'Webrige', 'version': '1.0'}})
             self.client.inline_images = (initialized.get('agentCapabilities', {}).get('promptCapabilities', {})
                                          .get('image') is True)
             if not self.client.policy_ready.wait(3):
@@ -410,7 +460,7 @@ class Harness:
         except BaseException:
             self.close()
             raise
-        self.signature = stamp
+        self.signature = signature
         self.on_event('engine', message='DeepSeek Harness 已连接', workspace=workspace)
         return workspace, stamp
 
@@ -477,6 +527,8 @@ class Harness:
         elif identifier not in self.loaded:
             try:
                 response = self.client.call('session/resume', dict(params, sessionId=identifier))
+            except MissingSessionError:
+                raise
             except AcpError as error:
                 raise SessionResumeError('DeepSeek Harness 暂时无法恢复原来的会话，本轮未提交。') from error
             self.loaded[identifier] = response.get('configOptions', [])
@@ -492,8 +544,15 @@ class Harness:
             stamp += ':' + hashlib.sha256(json.dumps([model, reasoning]).encode('utf-8')).hexdigest()
         saved = previous(stamp)
         try:
-            identifier, options = self.open_session(saved, workspace, mcp)
-            if not saved:
+            try:
+                identifier, options = self.open_session(saved, workspace, mcp)
+            except MissingSessionError:
+                if control and (control.cancelled.is_set() or not control.authorized()):
+                    raise TurnInterrupted()
+                identifier, options = self.open_session(None, workspace, mcp)
+                self.on_event('log', stage='engine', status='session_reset',
+                              message='DeepSeek Harness 的原会话已失效，本轮用此聊天的历史建立新会话。')
+            if identifier != saved:
                 remember(stamp, identifier)
             configured = self.provider, self.configured_model(settings)
             requested = model or next((option['id'] for option in choices(config_option(options, 'model'))
@@ -539,13 +598,24 @@ class Harness:
                                             '如实说明无法直接看图，不能说图是空白或请用户重复发送。')
                     else:
                         image_status.append('桥接已经取得附件，但未能把此文件转换成模型可读的图像。')
-            background = context(new=not saved)
+            background = context(new=identifier != saved)
             if image_status:
                 background += '\n\n【附件传递的真实状态】\n' + '\n'.join(image_status)
             parts = [{'type': 'text', 'text': background}, {'type': 'text', 'text': text}, *extra]
             if control and control.cancelled.is_set():
                 raise TurnInterrupted()
-            return self.client.prompt(identifier, parts, control)
+            result = self.client.prompt(identifier, parts, control)
+            if self.client.last_tools == 0 and PROMISE.search(result):
+                # 只补一次：模型刚才答应去查却没有调用任何工具，用户会一直等。
+                self.on_event('log', stage='engine', status='promise_retry',
+                              message='引擎只说了「去查」而没有调用工具，正在让它立刻完成。')
+                try:
+                    retried = self.client.prompt(identifier, [{'type': 'text', 'text': PROMISE_NOTE}], control)
+                except AcpError:
+                    retried = ''
+                if retried.strip():
+                    result = retried
+            return result
         except (AcpError, OSError, TurnInterrupted):
             self.close()
             raise

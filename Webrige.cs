@@ -19,7 +19,7 @@ using Forms = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Webrige")]
 [assembly: System.Reflection.AssemblyProduct("Webrige")]
-[assembly: System.Reflection.AssemblyVersion("0.5.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 internal static class Program
 {
@@ -90,6 +90,7 @@ internal sealed partial class WorkspaceWindow : Window
         {"stickers", new[]{"表情包", "\uE76E"}}, {"diagnostics", new[]{"诊断", "\uE9D9"}}
     };
     private readonly Grid viewport = new Grid();
+    private Func<bool> personaDraftDirty;
     private readonly TextBlock pageTitle = new TextBlock();
     private readonly TextBlock topState = new TextBlock();
     private string currentPage = "home";
@@ -138,7 +139,15 @@ internal sealed partial class WorkspaceWindow : Window
         string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
         Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
         if (!testing) Loaded += delegate { StartService(); };
-        Closing += delegate { StopService(); };
+        Closing += delegate(object sender, System.ComponentModel.CancelEventArgs args)
+        {
+            if (currentPage == "persona" && !ConfirmDiscardPersona())
+            {
+                args.Cancel = true;
+                return;
+            }
+            StopService();
+        };
     }
 
     internal static bool VerifyRuntime(bool runPython)
@@ -373,7 +382,7 @@ internal sealed partial class WorkspaceWindow : Window
         brand.Margin = new Thickness(5, 0, 0, 34);
         DockPanel.SetDock(brand, Dock.Top);
         sidebar.Children.Add(brand);
-        var version = Label("Webrige  0.5.6", 11, false, "#A7C6BF");
+        var version = Label("Webrige  1.0", 11, false, "#A7C6BF");
         version.Margin = new Thickness(10, 0, 0, 0);
         DockPanel.SetDock(version, Dock.Bottom);
         sidebar.Children.Add(version);
@@ -417,6 +426,8 @@ internal sealed partial class WorkspaceWindow : Window
 
     private void Navigate(string key)
     {
+        if (currentPage == "persona" && !ConfirmDiscardPersona()) return;
+        personaDraftDirty = null;
         currentPage = key;
         pageTitle.Text = pages[key][0];
         foreach (var nav in navigation) nav.Value.Background = Brush(nav.Key == key ? "#24554F" : "#00FFFFFF");
@@ -445,9 +456,17 @@ internal sealed partial class WorkspaceWindow : Window
             case "diagnostics": body = DiagnosticPage(); break;
             default: body = HomePage(); break;
         }
-        viewport.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                                                 Padding = new Thickness(25, 23, 25, 12), HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+        if (key == "persona") viewport.Children.Add(body);
+        else viewport.Children.Add(new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                                                     Padding = new Thickness(25, 23, 25, 12), HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
         Status();
+    }
+
+    private bool ConfirmDiscardPersona()
+    {
+        return personaDraftDirty == null || !personaDraftDirty() ||
+            MessageBox.Show(this, "人设有未保存的修改。要放弃这些修改吗？", "未保存的人设",
+                            MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
     }
 
     private static StackPanel Page(string title, string subtitle)
@@ -617,11 +636,22 @@ internal sealed partial class WorkspaceWindow : Window
         Field(standardPanel, "颜文字用量", emoji);
         standardPanel.Children.Add(Row(proactive, opinions, roast));
         standardPanel.Children.Add(Gap(8));
-        Field(standardPanel, "补充提示词", instructions);
+        standardPanel.Children.Add(new Expander { Header = "补充提示词", Content = instructions });
+        int loadedPreset = -1;
+        bool changingPreset = false;
+        System.Action presetLoaded = delegate { };
         presets.SelectionChanged += delegate
         {
             int index = presets.SelectedIndex;
-            if (index < 0) return;
+            if (changingPreset || index < 0) return;
+            if (!verifyPresets && !ConfirmDiscardPersona())
+            {
+                changingPreset = true;
+                presets.SelectedIndex = loadedPreset;
+                changingPreset = false;
+                return;
+            }
+            loadedPreset = index;
             var row = choices[index];
             preserved = row;
             name.Text = Text(row, "name"); personality.Text = Text(row, "personality"); style.Text = Text(row, "style");
@@ -641,6 +671,7 @@ internal sealed partial class WorkspaceWindow : Window
                 customName.Text = Text(row, "label");
             }
             mode.SelectedIndex = custom ? 1 : 0;
+            presetLoaded();
         };
         Func<Dictionary<string, object>> currentFields = delegate
         {
@@ -679,36 +710,96 @@ internal sealed partial class WorkspaceWindow : Window
             if (Text(custom, "promptMode") != "custom" || Text(custom, "fullPrompt") != fullPrompt.Text ||
                 customPanel.Visibility != Visibility.Visible || standardPanel.Visibility != Visibility.Collapsed)
                 throw new InvalidDataException("完全自定义提示词载入失败。");
+            return wrap;
         }
-        var saved = Label("", 12, false, "#0F665C");
+        var feedback = Label("", 12, false, "#0F665C");
+        var activePersona = Label("", 13, true);
+        var draftState = Label("", 12, false, "#52686B");
+        string savedDraft = json.Serialize(currentFields());
+        Func<bool> isDirty = delegate { return json.Serialize(currentFields()) != savedDraft; };
+        personaDraftDirty = isDirty;
+        System.Action updateDraftState = delegate
+        {
+            var applied = Persona();
+            string modeLabel = Text(applied, "promptMode") == "custom" ? "完全自定义" : "预设和字段";
+            activePersona.Text = "已保存的人设 · " + Text(applied, "label", Text(applied, "name", "小澄")) + " · " + modeLabel;
+            draftState.Text = isDirty() ? "有未保存的修改" : "修改保存后在下一轮生效";
+            feedback.Text = "";
+        };
+        presetLoaded = updateDraftState;
+        foreach (var field in new[] { name, personality, style, relationship, instructions, age, job, looks, background,
+                                      owner, privateLimit, groupLimit, fullPrompt, customName })
+            field.TextChanged += delegate { updateDraftState(); };
+        mode.SelectionChanged += delegate { updateDraftState(); };
+        emoji.SelectionChanged += delegate { updateDraftState(); };
+        foreach (var field in new[] { proactive, opinions, roast })
+        {
+            field.Checked += delegate { updateDraftState(); };
+            field.Unchecked += delegate { updateDraftState(); };
+        }
+        updateDraftState();
         Func<bool> validPersona = delegate
         {
             bool custom = mode.SelectedIndex == 1;
-            if (custom && String.IsNullOrWhiteSpace(fullPrompt.Text)) { saved.Text = "请填写完整的自定义提示词。"; return false; }
-            if (!custom && String.IsNullOrWhiteSpace(name.Text)) { saved.Text = "请给助手填写一个名字。"; return false; }
+            if (custom && String.IsNullOrWhiteSpace(fullPrompt.Text)) { feedback.Text = "请填写完整的自定义提示词。"; return false; }
+            if (!custom && String.IsNullOrWhiteSpace(name.Text)) { feedback.Text = "请给助手填写一个名字。"; return false; }
             return true;
         };
-        var actions = Row(Action("保存人设", delegate
+        var save = Action("保存人设", delegate
         {
             if (!validPersona()) return;
-            settings["persona"] = currentFields();
-            if (Save()) saved.Text = "已保存，从下一条消息开始使用。";
-        }, "AccentAction"), Action("导入预设 / 提示词", ImportPersonaPresets), Action("存为我的预设", delegate
+            object previous;
+            bool hadPersona = settings.TryGetValue("persona", out previous);
+            var fields = currentFields();
+            settings["persona"] = fields;
+            if (!Save())
+            {
+                if (hadPersona) settings["persona"] = previous;
+                else settings.Remove("persona");
+                feedback.Text = "保存失败，请检查 Webrige 的本地目录权限。";
+                return;
+            }
+            savedDraft = json.Serialize(fields);
+            updateDraftState();
+            feedback.Text = "已保存，从下一轮开始使用。";
+        }, "AccentAction");
+        System.Action reloadPresets = delegate
+        {
+            choices = builtIn.Concat(Items(Value(settings, "savedPersonas"))).ToList();
+            changingPreset = true;
+            presets.ItemsSource = choices.Select(row => Text(row, "label")).ToList();
+            presets.SelectedIndex = -1;
+            loadedPreset = -1;
+            changingPreset = false;
+        };
+        var actions = Row(Action("导入预设 / 提示词", delegate { ImportPersonaPresets(reloadPresets); }), Action("存为我的预设", delegate
         {
             if (!validPersona()) return;
             var fields = currentFields();
             var rows = Items(Value(settings, "savedPersonas"));
             rows.RemoveAll(item => Text(item, "label") == Text(fields, "label"));
             rows.Add(fields);
+            var previous = Value(settings, "savedPersonas");
             settings["savedPersonas"] = rows;
-            if (Save()) Navigate("persona");
-        }));
+            if (!Save())
+            {
+                settings["savedPersonas"] = previous;
+                feedback.Text = "预设保存失败。";
+                return;
+            }
+            reloadPresets();
+            feedback.Text = "已存为预设。";
+        }), Action("导出人设", delegate { if (validPersona()) ExportPersona(currentFields()); }));
         card.Children.Add(actions);
-        card.Children.Add(Row(Action("导出人设", delegate { if (validPersona()) ExportPersona(currentFields()); })));
-        card.Children.Add(Gap(6));
-        card.Children.Add(saved);
+        wrap.Children.Insert(3, Card(Column(activePersona, Gap(5), draftState)));
         wrap.Children.Add(Card(card));
-        return wrap;
+        var footer = Card(Column(Row(save, Action("到工作台试聊", delegate { Navigate("home"); })), feedback));
+        var layout = new DockPanel { Margin = new Thickness(25, 23, 25, 0) };
+        DockPanel.SetDock(footer, Dock.Bottom);
+        layout.Children.Add(footer);
+        layout.Children.Add(new ScrollViewer { Content = wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                                               HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
+        return layout;
     }
 
     private static string ContactName(Dictionary<string, object> row)

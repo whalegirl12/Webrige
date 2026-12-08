@@ -4,7 +4,7 @@ Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息
 
 ## 下载和使用
 
-从 [Releases](https://github.com/Banan1cee/Webrige/releases) 下载 Windows x64 安装程序。
+从 [Releases](https://github.com/whalegirl12/Webrige/releases) 下载 Windows x64 安装程序。
 
 1. 在「模型与推理」选择引擎，并在对应客户端完成登录。
 2. 在桌面微信登录后打开 Webrige，在「微信桥接」启动桥接并接入要使用的会话。

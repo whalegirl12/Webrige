@@ -39,8 +39,12 @@ DESKTOP_UI = threading.Lock()
 _WRG_GUI_MUTEX_NAME = 'Local\\webrige_gui'
 
 
-def _wrg_acquire_gui(timeout_ms=30000):
-    """跨进程 GUI 互斥：桌面引擎与微信 UIA 发送不能同时抢前台。"""
+def _wrg_acquire_gui(timeout_ms=30000, slice_ms=3000):
+    """跨进程 GUI 互斥：桌面引擎与微信 UIA 发送不能同时抢前台。
+
+    微信那条回复的发送通常只有几秒，但偶发（UIA 恢复、窗口还原）会占住几十秒。
+    按小片重试而不是一次等满，短争执就不会把整轮桌面任务判死。
+    """
     try:
         import ctypes
         from ctypes import wintypes
@@ -52,10 +56,16 @@ def _wrg_acquire_gui(timeout_ms=30000):
         handle = kernel32.CreateMutexW(None, False, _WRG_GUI_MUTEX_NAME)
         if not handle:
             return None
-        if kernel32.WaitForSingleObject(handle, int(timeout_ms)) not in (0, 0x80):
-            kernel32.CloseHandle(handle)
-            return None
-        return handle
+        deadline = time.monotonic() + max(0.0, timeout_ms / 1000.0)
+        while True:
+            remaining = deadline - time.monotonic()
+            wait_ms = int(min(slice_ms, max(0.0, remaining)) * 1000)
+            result = kernel32.WaitForSingleObject(handle, max(0, wait_ms))
+            if result in (0, 0x80):
+                return handle
+            if remaining <= 0:
+                kernel32.CloseHandle(handle)
+                return None
     except Exception:
         return None
 
@@ -76,14 +86,14 @@ def _wrg_release_gui(handle):
 
 
 class _WrgGuiMutex:
-    def __init__(self, timeout_ms=30000):
+    def __init__(self, timeout_ms=60000):
         self.timeout_ms = timeout_ms
         self.handle = None
 
     def __enter__(self):
         self.handle = _wrg_acquire_gui(self.timeout_ms)
         if not self.handle:
-            raise AcpError('微信或桌面引擎正在操作窗口，本轮未提交。')
+            raise AcpError('微信或桌面引擎正在操作窗口，等待后仍未轮到本轮，未提交。')
         return self
 
     def __exit__(self, *exc):
@@ -200,6 +210,8 @@ class WindowsApp:
         self.hwnd = 0
         self.pid = 0
         self.clipboard_restore_failed = False
+        self._document_cache = None
+        self._composer_cache = None
 
     def matches(self, hwnd, *, visible=True):
         g = self.windows
@@ -257,6 +269,8 @@ class WindowsApp:
             raise AcpError(f'请在本机打开并登录{self.label}，保留一个主窗口。')
         self.hwnd = candidates[0]
         self.pid = self.processes.GetWindowThreadProcessId(self.hwnd)[1]
+        self._document_cache = None
+        self._composer_cache = None
 
     def controls(self, root, depth=42, limit=1800, include_offscreen=False):
         nodes = [(root, 0)]
@@ -283,19 +297,43 @@ class WindowsApp:
         return matches
 
     def document(self):
-        if not self.matches(self.hwnd):
+        # 只读轮询时窗口缩在后台/最小化也要能读到文字，所以这里不要求可见。
+        if not self.matches(self.hwnd, visible=False):
+            self._document_cache = None
             raise AcpError(f'{self.label}主窗口已经变化。')
+        cached = getattr(self, '_document_cache', None)
+        if cached is not None:
+            try:
+                if cached.Exists(0, 0):
+                    return cached
+            except (COMError, OSError):
+                pass
+            self._document_cache = None
         root = self.uia.ControlFromHandle(self.hwnd)
         docs = self.find(root, lambda control: control.ControlTypeName == 'DocumentControl'
                          and self.is_app_document(control))
         if len(docs) != 1:
             raise AcpError(f'{self.label}当前版本未暴露可验证的聊天控件，无法安全提交任务。')
+        self._document_cache = docs[0]
         return docs[0]
 
     def is_app_document(self, control):
         return control.Name == self.label or control.AutomationId == 'RootWebArea'
 
     def composer(self, doc):
+        try:
+            doc_id = doc.GetRuntimeId()
+        except (COMError, OSError):
+            doc_id = None
+        cached = getattr(self, '_composer_cache', None)
+        if cached is not None:
+            editor, container, cached_doc = cached
+            try:
+                if cached_doc == doc_id and editor.Exists(0, 0) and container.Exists(0, 0):
+                    return editor, container
+            except (COMError, OSError):
+                pass
+            self._composer_cache = None
         container = self.find(doc, lambda control: control.AutomationId == 'input-engine-container')
         root, depth = (container[0], 15) if len(container) == 1 else (doc, 42)
         editors = self.find(root, lambda control: control.IsKeyboardFocusable and (
@@ -305,7 +343,32 @@ class WindowsApp:
                  or re.match(r'^(?:输入消息|发送消息|Message|Type a message)', control.Name or '', re.I)))), depth)
         if len(editors) != 1:
             raise AcpError(f'无法核验{self.label}唯一的消息输入框。')
-        return editors[0], container[0] if len(container) == 1 else editors[0]
+        scope = container[0] if len(container) == 1 else editors[0]
+        self._composer_cache = (editors[0], scope, doc_id)
+        return editors[0], scope
+
+    def await_document(self, timeout=15.0):
+        """等客户端把页面渲染出来（刚启动/刚更新后的第一次调用）。"""
+        deadline = time.monotonic() + max(1.0, timeout)
+        while True:
+            try:
+                return self.document()
+            except AcpError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
+
+    def document_text(self, doc):
+        """整页文字：一次 UIA TextPattern 取完，比逐控件遍历快两个数量级。"""
+        try:
+            pattern = doc.GetPattern(self.uia.PatternId.TextPattern)
+            if pattern is not None:
+                value = pattern.DocumentRange.GetText(-1)
+                if isinstance(value, str) and value.strip():
+                    return value
+        except (COMError, OSError, AttributeError):
+            pass
+        return '\n'.join(self.texts(doc, include_offscreen=True))
 
     def texts(self, root, include_offscreen=False):
         texts = []
@@ -464,10 +527,11 @@ class WindowsApp:
         draft = self.editor_text(editor)
         if not draft:
             return ''
+
         if not owns_draft(draft):
             raise AcpError(f'{self.label}有未发送草稿，请先处理。')
         self.focus(editor)
-        if not self.focused(editor) or not owns_draft(self.editor_text(editor)):
+        if not self.focused(editor) or self.editor_text(editor) != draft:
             raise AcpError(f'{self.label}的旧草稿状态已变化。')
         value = editor.GetPattern(self.uia.PatternId.ValuePattern)
         cleared = False
@@ -502,8 +566,9 @@ class WindowsApp:
         if len(buttons) != 1:
             raise AcpError(f'{self.label}没有可核验的' + ('新任务入口。' if task else '新对话入口。'))
         self.invoke(buttons[0])
+        self._composer_cache = None
         for _ in range(5):
-            time.sleep(0.25)
+            time.sleep(0.2)
             try:
                 doc = self.document()
                 editor, _ = self.composer(doc)
@@ -518,39 +583,74 @@ class WindowsApp:
         return (parent is not None and parent.AutomationId == 'flow_chat_sidebar'
                 and 'group/sidebar_nav_item' in control.ClassName.split())
 
-    def doubao_sidebar(self, doc):
-        sidebars = self.find(doc, lambda item: item.AutomationId == 'flow_chat_sidebar', depth=24)
+    def doubao_sidebar(self, doc, include_offscreen=False):
+        sidebars = self.find(doc, lambda item: item.AutomationId == 'flow_chat_sidebar', depth=24,
+                             include_offscreen=include_offscreen)
         return sidebars[0] if len(sidebars) == 1 else None
 
     def open_doubao_sidebar(self):
         doc = self.document()
-        if self.doubao_sidebar(doc) is not None:
+        # 文档地址已经是主聊天界面时侧栏必然存在，不必遍历控件树确认。
+        if self.document_value(doc).startswith('chrome://doubao-chat/'):
             return doc
-        buttons = self.find(doc, lambda item: item.ControlTypeName == 'ButtonControl' and item.Name == '展开侧栏')
+        if self.doubao_sidebar(doc) is not None or self.doubao_links(doc):
+            return doc
+        buttons = self.find(doc, lambda item: item.ControlTypeName == 'ButtonControl'
+                            and item.Name in ('展开侧栏', '收起侧栏'))
         if len(buttons) == 1:
             self.invoke(buttons[0])
             for _ in range(10):
                 time.sleep(0.15)
                 doc = self.document()
-                if self.doubao_sidebar(doc) is not None:
+                if self.doubao_sidebar(doc) is not None or self.doubao_links(doc):
                     return doc
+        # 窗口被遮挡/缩在后面时 Web 控件会整体标成 offscreen，拉一次前台再找。
+        try:
+            from bridge.window_activation import activate
+            activate(self.hwnd)
+        except (ImportError, OSError):
+            pass
+        for _ in range(6):
+            time.sleep(0.2)
+            doc = self.document()
+            if (self.doubao_sidebar(doc, include_offscreen=True) is not None
+                    or self.doubao_links(doc, include_offscreen=True)):
+                return doc
         raise AcpError('豆包对话侧栏暂不可用。请展开侧栏再重试。')
 
     def doubao_links(self, doc, include_offscreen=False):
-        sidebar = self.doubao_sidebar(doc)
-        if sidebar is None:
-            raise AcpError('豆包对话侧栏暂不可用。请展开侧栏再重试。')
-        return self.find(sidebar, lambda item: item.ControlTypeName == 'HyperlinkControl'
+        sidebar = self.doubao_sidebar(doc, include_offscreen=include_offscreen)
+        # 侧栏锚点在部分版本会换 aid，但会话行本身仍可核验；找不到锚点就整页找。
+        root = sidebar if sidebar is not None else doc
+        return self.find(root, lambda item: item.ControlTypeName == 'HyperlinkControl'
                          and 'group/conversation-item' in item.ClassName.split()
-                         and DOUBAO_CHAT_ID.fullmatch(item.AutomationId), include_offscreen=include_offscreen)
+                         and DOUBAO_CHAT_ID.fullmatch(item.AutomationId),
+                         include_offscreen=include_offscreen)
+
+    def document_value(self, doc):
+        try:
+            value = doc.GetValuePattern().Value
+            return value if isinstance(value, str) else ''
+        except (COMError, AttributeError):
+            return ''
 
     def session_target(self, doc):
         if self.label == APPS['doubao'][0]:
+            # 文档地址里直接带当前对话 id（形如 …/chat/38459014661893378），
+            # 比遍历侧栏快两个数量级。地址没有 id 时（首页）再回落。
+            match = re.search(r'/chat/(?:conversation_)?([0-9]{6,})', self.document_value(doc))
+            if match:
+                return 'conversation_' + match[1]
+            if str(self.document_value(doc)).startswith('chrome://doubao-chat/'):
+                # 首页/刚新建的对话，地址里没有对话 id，本来就没有「当前对话」。
+                return None
             current = [link.AutomationId for link in self.doubao_links(doc, include_offscreen=True)
                        if 'current=page' in link.AriaProperties.split(';')]
             if len(current) > 1:
                 raise AcpError('无法核验豆包唯一的当前对话。')
-            return current[0] if current else None
+            if current:
+                return current[0]
+            return None
         targets = []
         for item in self.find(doc, lambda control: control.ControlTypeName in ('TabItemControl', 'ListItemControl')
                               and control.Name and control.Name != '新建任务'):
@@ -565,6 +665,7 @@ class WindowsApp:
         target = record.get('target')
         if self.label == APPS['doubao'][0] and isinstance(target, str):
             return bool(DOUBAO_CHAT_ID.fullmatch(target) and self.session_target(doc) == target)
+        # 这里要求标记行严格成行，TextPattern 会把块并成一行，所以走控件遍历（调用很少）。
         lines = self.texts(doc)
         token = record['token']
         return bool(result_text(lines, token) or self.request_sent(doc, lines, token))
@@ -613,6 +714,7 @@ class WindowsApp:
                 if not selection:
                     return None
                 selection.Select()
+            self._composer_cache = None
             for _ in range(12):
                 time.sleep(0.2)
                 try:
@@ -667,6 +769,21 @@ class WindowsApp:
             raise AcpError(f'无法激活{self.label}主窗口。')
         raise AcpError(f'{self.label}输入框焦点无法核验。')
 
+    def paste_text(self, editor, text):
+        """整段粘贴；超过客户端单次粘贴上限时切片粘贴。
+
+        WorkBuddy 5.11 单次粘贴超过约 3 千字会把正文折叠成一个
+        「WEBRIGE-RE...」摘要块，输入框里就读不到完整请求，草稿核验必然失败。
+        分片粘贴实测 6 千多字仍然原样落在输入框里。
+        """
+        limit = int(getattr(self, 'paste_limit', 0) or 0)
+        if not limit or len(text) <= limit:
+            self.paste(editor, text)
+            return
+        for index in range(0, len(text), limit):
+            self.paste(editor, text[index:index + limit])
+            time.sleep(0.15)
+
     def paste(self, editor, value, files=False):
         clip = self.clipboard
         self.focus(editor)
@@ -695,10 +812,28 @@ class WindowsApp:
                 clip.CloseClipboard()
             sequence = clip.GetClipboardSequenceNumber()
             try:
-                if not self.focused(editor) or clip.GetClipboardSequenceNumber() != sequence:
+                # 焦点被抢（用户切窗口、客户端自己重绘）时先重新聚焦再粘，
+                # 不要一次失焦就让整轮失败——这条以前会把内部报错直接发到微信。
+                pasted = False
+                for attempt in range(3):
+                    try:
+                        focused = self.focused(editor)
+                    except (COMError, OSError):
+                        focused = False
+                    if not focused:
+                        try:
+                            self.focus(editor)
+                        except AcpError:
+                            if attempt == 2:
+                                raise
+                    if (self.focused(editor) and clip.GetClipboardSequenceNumber() == sequence):
+                        self.uia.SendKeys('{Ctrl}v', waitTime=0.15)
+                        time.sleep(0.2)
+                        pasted = True
+                        break
+                    time.sleep(0.15)
+                if not pasted and not self.focused(editor):
                     raise AcpError(f'{self.label}输入框焦点已变化。')
-                self.uia.SendKeys('{Ctrl}v', waitTime=0.15)
-                time.sleep(0.35)
             finally:
                 if clip.GetClipboardSequenceNumber() == sequence:
                     try:
@@ -738,7 +873,7 @@ class WindowsApp:
                 raise AcpError(f'{self.label}输入框出现了已有草稿，这次没有提交任务。')
             if not attachments and not remember_draft(prompt):
                 raise AcpError('无法记录 Webrige 草稿归属，本轮未输入。')
-            self.paste(editor, prompt)
+            self.paste_text(editor, prompt)
             editor, _ = self.composer(self.document())
             draft = self.editor_text(editor)
             if draft:
@@ -757,11 +892,16 @@ class WindowsApp:
             raise TurnInterrupted()
         if not attachments and not remember_draft(draft, submitted=True):
             raise AcpError('无法记录桌面任务提交状态，这次没有发送。')
-        if not self.focused(editor):
+        for _attempt in range(3):
+            if self.focused(editor):
+                break
             self.focus(editor)
             verify_destination()
-            if not draft_matches(self.editor_text(editor), prompt, token) or not self.focused(editor):
-                raise AcpError(f'{self.label}发送前的输入框焦点已变化。')
+            if draft_matches(self.editor_text(editor), prompt, token) and self.focused(editor):
+                break
+            time.sleep(0.25)
+        else:
+            raise AcpError(f'{self.label}发送前的输入框焦点已变化。')
         self.uia.SendKeys('{Enter}', waitTime=0.15)
 
     def download(self, doc, prefix):
@@ -809,6 +949,9 @@ class WindowsApp:
 
 
 class WorkBuddyWindow(WindowsApp):
+    # 超过约 3 千字的单次粘贴会被折叠成摘要块，按片粘。
+    paste_limit = 2500
+
     def is_app_document(self, control):
         return super().is_app_document(control) or (control.Name or '').startswith(self.label + ' ')
 
@@ -824,6 +967,19 @@ class WorkBuddyWindow(WindowsApp):
         return buttons[0] if len(buttons) == 1 else None
 
     def composer(self, doc):
+        try:
+            doc_id = doc.GetRuntimeId()
+        except (COMError, OSError):
+            doc_id = None
+        cached = getattr(self, '_composer_cache', None)
+        if cached is not None:
+            editor, scope, cached_doc = cached
+            try:
+                if cached_doc == doc_id and editor.Exists(0, 0) and scope.Exists(0, 0):
+                    return editor, scope
+            except (COMError, OSError):
+                pass
+            self._composer_cache = None
         editors = self.find(doc, lambda control: control.ControlTypeName == 'EditControl'
                             and control.IsKeyboardFocusable and control.GetPattern(self.uia.PatternId.ValuePattern))
         matches = []
@@ -838,6 +994,7 @@ class WorkBuddyWindow(WindowsApp):
                     break
         if len(matches) != 1:
             raise AcpError('无法核验 WorkBuddy 的任务输入框。')
+        self._composer_cache = (matches[0][0], matches[0][1], doc_id)
         return matches[0]
 
     def open_new(self, doc, task, owns_draft=lambda _: False):
@@ -867,6 +1024,7 @@ class WorkBuddyWindow(WindowsApp):
             if len(fresh) == 1:
                 selection = fresh[0].GetPattern(self.uia.PatternId.SelectionItemPattern)
                 if selection and selection.IsSelected:
+                    self._composer_cache = None
                     editor, _ = self.composer(doc)
                     if not self.editor_text(editor):
                         return doc
@@ -879,7 +1037,7 @@ class WorkBuddyWindow(WindowsApp):
         verify_destination()
         # Setting the accessibility value alone updates the text but does not
         # activate the desktop application's input handler or Send button.
-        self.paste(editor, prompt)
+        self.paste_text(editor, prompt)
         editor, scope = self.composer(self.document())
         button = self.send_button(scope)
         draft = self.editor_text(editor)
@@ -896,6 +1054,10 @@ class WorkBuddyWindow(WindowsApp):
 
 
 class DesktopApp:
+    def prewarm(self, settings, system=''):
+        # 桌面客户端没有常驻子进程可预热；预热也不能去碰用户的窗口。
+        return None
+
     def __init__(self, state, stopping, on_event, permissions, tools=None, *, key):
         self.state, self.stopping, self.on_event, self.tools = Path(state), stopping, on_event, tools
         self.key = key
@@ -1030,7 +1192,7 @@ class DesktopApp:
         # Ordinary Doubao chats upload the supplied files without opening a
         # native work surface that may have access to the user's projects.
         task = workbuddy or not restricted and (bool(attachments) or wants_file)
-        profile = [str(executable), system, settings.get('persona'), task,
+        profile = [str(executable), getattr(system, 'binding_text', system), settings.get('persona'), task,
                    settings.get(self.key + 'ModelChoice'), settings.get(self.key + 'Reasoning'),
                    settings.get(self.key + 'Workspace'), settings.get('doubaoChatMode')]
 
@@ -1070,12 +1232,13 @@ class DesktopApp:
             panel = WorkBuddyWindow(self.label, executable) if workbuddy else WindowsApp(self.label, executable)
             with _WrgGuiMutex():
                 panel.connect()
+                panel.await_document()
                 previous_target = panel.session_target(panel.open_doubao_sidebar()) if not workbuddy else None
                 saved = previous(stamp)
                 if saved:
                     restored = panel.restore_session(saved_session(saved), self.owns_draft)
                     if not restored:
-                        raise SessionResumeError(f'{self.label}暂时无法恢复原来的对话，本轮未提交。请在客户端打开原对话后重试。')
+                        raise SessionResumeError(f'{self.label}暂时无法恢复原来的会话，本轮未提交。')
                 elif not restricted and not workbuddy:
                     # Bring forward an older owner binding when its native
                     # conversation can still be verified.
@@ -1101,10 +1264,9 @@ class DesktopApp:
                 if restricted:
                     panel.verify_doubao_chat()
                 request = (f'WEBRIGE-REQUEST-{token}\n' + (system + '\n\n' if not restored else '')
-                           + '以下任务使用当前 App 内提供的工具完成。'
-                             '当前任务不授权操作系统设置、磁盘、其他会话或未附上的本地文件。\n'
+                           + '仅使用当前 App 的授权工具和所提供的文件。禁止操作系统设置、磁盘或其他会话。\n'
                            + context(new=not restored) + '\n' + sources + artifact + '\n当前任务：\n' + text
-                           + f'\n\n最终答复的首行单独写 WEBRIGE-RESULT-{token}，末行单独写 WEBRIGE-DONE-{token}，中间写结果。')
+                           + f'\n\n首行 WEBRIGE-RESULT-{token}，末行 WEBRIGE-DONE-{token}，正文写在两行之间。')
                 panel.stage(request, token, () if workbuddy else attachments, active, can_submit, self.remember_draft,
                             verify_destination=verify_destination)
             record = {'token': token, 'task': task, 'target': restored.get('target') if restored else initial_target}
@@ -1113,18 +1275,29 @@ class DesktopApp:
                 self.on_event('log', stage='engine', status='clipboard_restore_failed',
                               message='任务已提交。Windows 未能恢复输入前的剪贴板。')
             deadline = time.monotonic() + (300 if workbuddy else WAIT_SECONDS)
+            next_deep = 0.0
             while active() and time.monotonic() < deadline:
-                time.sleep(0.65)
+                time.sleep(0.2)
                 try:
                     doc = panel.document()
-                    lines = panel.texts(doc)
+                    fast = panel.document_text(doc)
+                    lines = [fast]
                     answer = result_text(lines, token)
+                    if not answer and time.monotonic() >= next_deep:
+                        # TextPattern 会把块并成一行，标记行不一定成行；
+                        # 每秒用控件遍历做一次权威解析，其余轮询走快照。
+                        next_deep = time.monotonic() + 1.0
+                        lines = panel.texts(doc)
+                        answer = result_text(lines, token)
                     if not record['target'] and (answer or panel.request_sent(doc, lines, token)):
                         target = panel.session_target(doc)
                         if target and (restored or target != previous_target):
                             record['target'] = target
                             remember(stamp, json.dumps(record, ensure_ascii=False))
-                except COMError:
+                except (COMError, AcpError):
+                    # 客户端重绘/切走时控件会短暂读不到；只有窗口真的没了才放弃。
+                    if not panel.matches(panel.hwnd, visible=False):
+                        raise
                     continue
                 if answer:
                     if not active():

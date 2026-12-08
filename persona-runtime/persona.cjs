@@ -35,7 +35,7 @@ const config = configure(input);
 const msg = input.message || {};
 const parts = buildPromptParts({
   config, msg, profile: { count: input.count || 0 },
-  notes: input.notes || [], now: new Date(input.now || Date.now()),
+  compact: true, now: new Date(input.now || Date.now()),
 });
 const emoji = Math.random() < emojiChanceFor(config) ? kaomojiPick() : '';
 process.stdout.write(JSON.stringify({ ...parts, emoji }));

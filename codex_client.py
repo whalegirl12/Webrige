@@ -205,6 +205,11 @@ class Codex:
         self.on_event, self.permissions, self.tools = on_event, permissions, tools
         self.client, self.key = None, None
         self.loaded = set()
+        self.ensure_lock = threading.Lock()
+
+    def prewarm(self, settings, system=''):
+        """先把 Codex app-server 拉起来，第一条消息少等几秒进程启动。"""
+        self.ensure(settings)
 
     def workspace(self, settings):
         restricted = settings.get('capability', 'owner') != 'owner'
@@ -220,6 +225,10 @@ class Codex:
         return str(path.resolve(strict=True))
 
     def ensure(self, settings):
+        with self.ensure_lock:
+            return self._ensure_locked(settings)
+
+    def _ensure_locked(self, settings):
         executable = find_codex(settings.get('codexPath', ''))
         if not executable:
             raise AcpError('未发现 Codex。请先安装并登录 Codex，或在「模型与推理」选择 codex.exe。')
@@ -256,7 +265,7 @@ class Codex:
 
     def connect(self, executable, workspace, overrides):
         self.client = AppServer(executable, workspace, self.stopping, overrides)
-        self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '0.5.6'},
+        self.client.call('initialize', {'clientInfo': {'name': 'webrige', 'title': 'Webrige', 'version': '1.0'},
                                         'capabilities': {'experimentalApi': True}})
         self.client.write(method='initialized', params={})
 
@@ -313,7 +322,7 @@ class Codex:
             params['config'] = {'model_reasoning_effort': effort}
         dynamic = [dict(tool, type='function') for tool in TOOLS
                    if self.tools and (scope == 'owner' or scope == 'attachments' and tool['name'] in ATTACHMENT_TOOLS)]
-        profile = [self.key, params, effort, dynamic]
+        profile = [self.key, dict(params, developerInstructions=getattr(system, 'binding_text', system)), effort, dynamic]
         if scope != 'owner':
             profile.extend(['persistent', scope])
         stamp = hashlib.sha256(json.dumps(profile, ensure_ascii=False,

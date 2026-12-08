@@ -25,6 +25,53 @@ from reply_format import wechat_bubbles
 
 
 class HarnessDiscovery(unittest.TestCase):
+    def test_session_resume_only_replaces_an_explicitly_missing_session(self):
+        from queue import Queue
+        from unittest.mock import Mock, call
+        from acp_client import AcpClient, Harness, SessionResumeError
+
+        for error, expired in (
+            ({'message': 'Session not found: old-session'}, True),
+            ({'message': 'Transport error while loading session'}, False),
+            ({'message': 'Timeout', 'data': {'code': 'network_error'}}, False),
+        ):
+            with self.subTest(error=error):
+                engine = Harness(self.root, threading.Event(), Mock(), Mock())
+                engine.ensure = Mock(return_value=(str(self.root), 'stamp'))
+                client = object.__new__(AcpClient)
+                client.sequence = 0
+                client.frames = Queue()
+                client.frames.put({'id': 1, 'error': error})
+                client.frames.put({'id': 2, 'result': {'sessionId': 'new-session'}})
+                client.control = None
+                client.stopping = threading.Event()
+                client.write = Mock()
+                client.inline_images = True
+                client.last_tools = 0
+                client.prompt = Mock(return_value='回复')
+                client.close = Mock()
+                engine.client = client
+                context = Mock(return_value='只包含该微信聊天的历史')
+                remember = Mock()
+                previous = Mock(return_value='old-session')
+                if expired:
+                    self.assertEqual(engine.execute({}, '', previous, remember, '原消息', context), '回复')
+                    remember.assert_called_once_with('stamp', 'new-session')
+                    context.assert_called_once_with(new=True)
+                    self.assertEqual(client.prompt.call_count, 1)
+                    self.assertEqual(client.prompt.call_args.args[0], 'new-session')
+                    self.assertEqual(client.write.call_args_list, [
+                        call(id=1, method='session/resume',
+                             params={'cwd': str(self.root), 'mcpServers': [], 'sessionId': 'old-session'}),
+                        call(id=2, method='session/new', params={'cwd': str(self.root), 'mcpServers': []}),
+                    ])
+                else:
+                    with self.assertRaises(SessionResumeError):
+                        engine.execute({}, '', previous, remember, '原消息', context)
+                    self.assertEqual(client.write.call_count, 1)
+                    remember.assert_not_called()
+                    client.prompt.assert_not_called()
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(scratch.cleanup)
@@ -531,6 +578,7 @@ class SessionBindingVerification(unittest.TestCase):
             finally:
                 store.close()
 
+    @patch('conversation.MESSAGE_SETTLE', 0.0)
     def test_store_migrates_and_scopes_native_bindings_to_each_chat(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
             filename = Path(scratch) / 'sessions.sqlite3'
@@ -569,6 +617,7 @@ class SessionBindingVerification(unittest.TestCase):
             finally:
                 store.close()
 
+    @patch('conversation.MESSAGE_SETTLE', 0.0)
     def test_reconnect_keeps_history_other_engines_and_other_chats(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
             root = Path(scratch)
@@ -994,7 +1043,8 @@ class Verification(unittest.TestCase):
                 self.request('/api/reminders/ack', {'id': notice['id'], 'ok': True})
                 self.assertEqual(self.request('/api/reminders/due')['items'], [])
                 row = self.store.history(self.account, group)[-1]
-                self.assertEqual((row['state'], row['reply']), ('failed', 'local detail'))
+                self.assertEqual(row['state'], 'failed')
+                self.assertEqual(row['reply'], notice['text'])
 
     def test_consecutive_messages_merge_and_group_senders_stay_separate(self):
         group = 'group@chatroom'
@@ -1650,10 +1700,11 @@ assert statuses == [0], statuses
     def test_desktop_reuses_verified_session_and_injects_persona_once(self):
         from unittest.mock import Mock, patch
         from acp_client import SessionResumeError
+        from conversation import SystemPrompt
         from desktop_client import DesktopApp
 
         desktop = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
-        panel = Mock(clipboard_restore_failed=False)
+        panel = Mock(clipboard_restore_failed=False, document_text=Mock(return_value=''))
         panel.session_target.side_effect = [None, None, 'conversation_11', 'conversation_33', 'conversation_11']
         panel.restore_session.side_effect = [{'token': '001122aabbcc', 'target': 'conversation_11', 'task': False}, None]
         panel.texts.side_effect = [
@@ -1665,16 +1716,20 @@ assert statuses == [0], statuses
         with patch('desktop_client.WindowsApp', return_value=panel), \
                 patch('desktop_client.installed_app', return_value=self.directory / 'Doubao.exe'), \
                 patch('desktop_client.secrets.token_hex', side_effect=['001122aabbcc','112233aabbcc','223344aabbcc']), \
+                patch('desktop_client._wrg_acquire_gui', return_value=1), \
+                patch('desktop_client._wrg_release_gui'), \
                 patch('desktop_client.time.sleep'):
             desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, '开始', context)
             photo = {'path': str(self.directory / 'photo.png'), 'name': 'photo.png', 'mime': 'image/png'}
-            desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, '看照片', context, attachments=[photo])
+            compact = SystemPrompt('精简人设示例', '自定义人设示例')
+            desktop.execute({}, compact, binding.get, binding.__setitem__, '看照片', context, attachments=[photo])
             with self.assertRaises(SessionResumeError):
                 desktop.execute({}, '自定义人设示例', binding.get, binding.__setitem__, '重试', context)
         first, second = [call.args[0] for call in panel.stage.call_args_list]
         self.assertEqual(panel.open_new.call_count, 1)
         self.assertIn('自定义人设示例', first)
         self.assertNotIn('自定义人设示例', second)
+        self.assertNotIn('精简人设示例', second)
         self.assertIn('会话记忆', second)
         self.assertEqual(panel.stage.call_args.args[2], [photo])
         self.assertEqual(len(binding), 1)
@@ -1685,7 +1740,7 @@ assert statuses == [0], statuses
 
         engine = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
         token = '001122aabbcc'
-        panel = Mock(clipboard_restore_failed=False)
+        panel = Mock(clipboard_restore_failed=False, document_text=Mock(return_value=''))
         panel.texts.return_value = [f'WEBRIGE-RESULT-{token}', '收到图片', f'WEBRIGE-DONE-{token}']
         panel.stage.side_effect = lambda prompt, token, files, active, can_submit, remember, **kw: can_submit()
         panel.session_target.side_effect = ['conversation_11', 'conversation_22', 'conversation_22', 'conversation_33']
@@ -1725,11 +1780,11 @@ assert statuses == [0], statuses
         from desktop_client import DesktopApp
 
         engine = DesktopApp(self.directory, self.service.stop, self.service.emit, self.service.permission, key='doubao')
-        panel = Mock(clipboard_restore_failed=False)
+        panel = Mock(clipboard_restore_failed=False, document_text=Mock(return_value=''))
         panel.session_target.side_effect = ['conversation_11', None, 'conversation_22']
         panel.request_sent.return_value = True
         panel.texts.return_value = ['WEBRIGE-REQUEST-001122aabbcc']
-        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 200]), sleep=Mock())
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 0, 200]), sleep=Mock())
         remember = Mock()
         with (
             patch('desktop_client.WindowsApp', return_value=panel),
@@ -1845,6 +1900,7 @@ assert statuses == [0], statuses
         from unittest.mock import Mock
         from acp_client import AcpError
         from codex_client import Codex
+        from conversation import SystemPrompt
 
         engine = Codex(self.directory, self.service.stop, self.service.emit, self.service.permission)
         workspace, instructions = str(self.directory), '人设'
@@ -1856,10 +1912,12 @@ assert statuses == [0], statuses
                                               sort_keys=True).encode()).hexdigest()
         previous, remember = {old_stamp: 'existing-thread'}.get, Mock()
         engine.client.call.return_value = {'thread': {'id': 'existing-thread'}, 'reasoningEffort': 'low'}
-        args = (instructions, previous, remember, '继续', lambda **_: '')
+        compact = SystemPrompt('精简人设', instructions)
+        args = (compact, previous, remember, '继续', lambda **_: '')
         self.assertEqual(engine.execute({'codexReasoning': ''}, *args), '回复')
         method, params = engine.client.call.call_args.args
         self.assertEqual((method, params['threadId']), ('thread/resume', 'existing-thread'))
+        self.assertEqual(params['developerInstructions'], '精简人设')
         self.assertEqual(params['config'], {'model_reasoning_effort': 'low'})
         self.assertEqual(engine.turn.call_args.args[2], 'low')
         remember.assert_not_called()
