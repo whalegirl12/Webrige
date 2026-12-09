@@ -131,21 +131,23 @@ internal sealed partial class WorkspaceWindow : Window
         FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
         FontSize = 13;
         UseLayoutRounding = true;
-        Background = Brush("#F2F7F5");
         string icon = Path.Combine(root, "Webrige.ico");
         if (File.Exists(icon)) Icon = BitmapFrame.Create(new Uri(icon));
         if (!testing) LoadSettings();
+        ApplyAppearance(Text(settings, ThemeSetting) == "dark");
+        Background = Brush("#F2F7F5");
         Content = Shell();
         string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
         Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
-        if (!testing) Loaded += delegate { StartService(); };
+        if (!testing) Loaded += delegate { StartService(); CheckReleaseInformation(); };
         Closing += delegate(object sender, System.ComponentModel.CancelEventArgs args)
         {
-            if (currentPage == "persona" && !ConfirmDiscardPersona())
+            if (!handingOffUpdate && currentPage == "persona" && !ConfirmDiscardPersona())
             {
                 args.Cancel = true;
                 return;
             }
+            if (updateDownload != null) updateDownload.Cancel();
             StopService();
         };
     }
@@ -204,6 +206,8 @@ internal sealed partial class WorkspaceWindow : Window
             throw new InvalidDataException("诊断未标出失败检查。");
         diagnosticChecks.Clear();
         diagnosticHint = "";
+        VerifyReleaseFeatures();
+        VerifyAppearance();
         string selected = Environment.GetEnvironmentVariable("WEBRIGE_UI_RENDER_PAGE");
         Navigate(selected != null && pages.ContainsKey(selected) ? selected : "home");
         var visual = (UIElement)Content;
@@ -219,13 +223,6 @@ internal sealed partial class WorkspaceWindow : Window
             encoder.Frames.Add(BitmapFrame.Create(image));
             using (var stream = File.Create(capture)) encoder.Save(stream);
         }
-    }
-
-    private static SolidColorBrush Brush(string color)
-    {
-        var brush = (SolidColorBrush)new BrushConverter().ConvertFromString(color);
-        brush.Freeze();
-        return brush;
     }
 
     private static Dictionary<string, object> Record(params object[] args)
@@ -332,7 +329,7 @@ internal sealed partial class WorkspaceWindow : Window
         catch (Exception) { Log("无法保存设置。请检查 Webrige 的本地目录权限。"); return false; }
     }
 
-    private static TextBlock Label(string text, double size = 13, bool strong = false, string color = "#192A2D")
+    private TextBlock Label(string text, double size = 13, bool strong = false, string color = "#192A2D")
     {
         return new TextBlock { Text = text, FontSize = size, Foreground = Brush(color),
                                FontWeight = strong ? FontWeights.SemiBold : FontWeights.Normal, TextWrapping = TextWrapping.Wrap };
@@ -345,7 +342,7 @@ internal sealed partial class WorkspaceWindow : Window
         return button;
     }
 
-    private static Border Card(UIElement body, string color = "#FFFFFF")
+    private Border Card(UIElement body, string color = "#FFFFFF")
     {
         return new Border { Child = body, Background = Brush(color), BorderBrush = Brush("#DCE8E5"),
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(14), Padding = new Thickness(20), Margin = new Thickness(0, 0, 0, 14) };
@@ -373,19 +370,24 @@ internal sealed partial class WorkspaceWindow : Window
         shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(192) });
         shell.ColumnDefinitions.Add(new ColumnDefinition());
         var sidebar = new DockPanel { Margin = new Thickness(14, 22, 14, 16), LastChildFill = true };
-        var emblem = new Border { Background = Brush("#0F665C"), CornerRadius = new CornerRadius(11), Width = 38, Height = 38, Child =
+        var emblem = new Border { CornerRadius = new CornerRadius(11), Width = 38, Height = 38, Child =
             new TextBlock { Text = "W", Foreground = Brushes.White, FontFamily = new FontFamily("Segoe UI"), FontSize = 24, FontWeight = FontWeights.Bold,
                 TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
+        emblem.SetResourceReference(Border.BackgroundProperty, "Accent");
         var word = Label("Webrige", 19, true);
         word.Margin = new Thickness(10, 7, 0, 0);
         var brand = Row(emblem, word);
         brand.Margin = new Thickness(5, 0, 0, 34);
         DockPanel.SetDock(brand, Dock.Top);
         sidebar.Children.Add(brand);
-        var version = Label("Webrige  1.0", 11, false, "#A7C6BF");
+        int versionParts = RunningVersion.Revision > 0 ? 4 : RunningVersion.Build > 0 ? 3 : 2;
+        var version = Label("Webrige  " + RunningVersion.ToString(versionParts), 11, false, "#A7C6BF");
         version.Margin = new Thickness(10, 0, 0, 0);
         DockPanel.SetDock(version, Dock.Bottom);
         sidebar.Children.Add(version);
+        var footer = ReleaseFooter();
+        DockPanel.SetDock(footer, Dock.Bottom);
+        sidebar.Children.Add(footer);
         var entries = new StackPanel();
         foreach (var name in new[] { "home", "wechat", "history", "persona", "engine", "voice", "stickers", "diagnostics" })
         {
@@ -410,8 +412,10 @@ internal sealed partial class WorkspaceWindow : Window
         topState.VerticalAlignment = VerticalAlignment.Center;
         var station = new Border { CornerRadius = new CornerRadius(14), Background = Brush("#E2F2EB"), Padding = new Thickness(10, 5, 10, 5),
                                    Child = topState, VerticalAlignment = VerticalAlignment.Center };
-        DockPanel.SetDock(station, Dock.Right);
-        header.Children.Add(station);
+        var topActions = Row(station, AnnouncementButton(), ThemeButton());
+        topActions.VerticalAlignment = VerticalAlignment.Center;
+        DockPanel.SetDock(topActions, Dock.Right);
+        header.Children.Add(topActions);
         pageTitle.FontWeight = FontWeights.SemiBold;
         pageTitle.FontSize = 14;
         pageTitle.VerticalAlignment = VerticalAlignment.Center;
@@ -421,6 +425,9 @@ internal sealed partial class WorkspaceWindow : Window
         work.Children.Add(top);
         work.Children.Add(viewport);
         shell.Children.Add(work);
+        var popups = ReleasePopups();
+        Grid.SetColumn(popups, 1);
+        shell.Children.Add(popups);
         return shell;
     }
 
@@ -469,7 +476,7 @@ internal sealed partial class WorkspaceWindow : Window
                             MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
     }
 
-    private static StackPanel Page(string title, string subtitle)
+    private StackPanel Page(string title, string subtitle)
     {
         return Column(Label(title, 27, true), Gap(5), Label(subtitle, 13, false, "#52686B"), Gap(18));
     }
@@ -556,7 +563,7 @@ internal sealed partial class WorkspaceWindow : Window
                              VerticalScrollBarVisibility = multi ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled };
     }
 
-    private static void Field(StackPanel page, string label, Control input)
+    private void Field(StackPanel page, string label, Control input)
     {
         page.Children.Add(Label(label, 13, true));
         page.Children.Add(Gap(5));
@@ -1113,7 +1120,7 @@ internal sealed partial class WorkspaceWindow : Window
         conversationScroll.ScrollToEnd();
     }
 
-    private static Border Bubble(string author, string text, string color, bool right)
+    private Border Bubble(string author, string text, string color, bool right)
     {
         var bubble = new Border { Background = Brush(color), CornerRadius = new CornerRadius(10), Padding = new Thickness(11, 7, 11, 8),
                                   Margin = new Thickness(2, 2, 13, 7), MaxWidth = 530,

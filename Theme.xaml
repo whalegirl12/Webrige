@@ -5,14 +5,20 @@
   <SolidColorBrush x:Key="Line" Color="#DCE8E5" />
   <SolidColorBrush x:Key="Page" Color="#F2F7F5" />
   <SolidColorBrush x:Key="Focus" Color="#237568" />
+  <SolidColorBrush x:Key="Surface" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="InputSurface" Color="#FBFDFC" />
+  <SolidColorBrush x:Key="FocusBorder" Color="#3C8E81" />
+  <SolidColorBrush x:Key="InputGlyph" Color="#39766D" />
+  <SolidColorBrush x:Key="SelectionSurface" Color="#E2F2EB" />
+  <SolidColorBrush x:Key="ScrollThumb" Color="#A9BCB7" />
   <Style TargetType="TextBlock">
-    <Setter Property="Foreground" Value="{StaticResource Ink}" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
     <Setter Property="TextWrapping" Value="Wrap" />
   </Style>
   <Style TargetType="Button" x:Key="Action">
-    <Setter Property="Foreground" Value="{StaticResource Ink}" />
-    <Setter Property="Background" Value="White" />
-    <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+    <Setter Property="Background" Value="{DynamicResource Surface}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="Padding" Value="14,7" />
     <Setter Property="MinHeight" Value="34" />
@@ -28,7 +34,7 @@
           <ControlTemplate.Triggers>
             <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ButtonFace" Property="Opacity" Value="0.80" /></Trigger>
             <Trigger Property="IsPressed" Value="True"><Setter TargetName="ButtonFace" Property="Opacity" Value="0.63" /></Trigger>
-            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ButtonFace" Property="BorderBrush" Value="#3C8E81" /></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ButtonFace" Property="BorderBrush" Value="{DynamicResource FocusBorder}" /></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter TargetName="ButtonFace" Property="Opacity" Value="0.47" /></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -36,8 +42,8 @@
     </Setter>
   </Style>
   <Style TargetType="Button" x:Key="AccentAction" BasedOn="{StaticResource Action}">
-    <Setter Property="Background" Value="{StaticResource Accent}" />
-    <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+    <Setter Property="Background" Value="{DynamicResource Accent}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Accent}" />
     <Setter Property="Foreground" Value="White" />
   </Style>
   <Style TargetType="Button" x:Key="Nav" BasedOn="{StaticResource Action}">
@@ -49,20 +55,36 @@
     <Setter Property="MinHeight" Value="42" />
   </Style>
   <Style TargetType="TextBox">
-    <Setter Property="Background" Value="#FBFDFC" />
-    <Setter Property="BorderBrush" Value="{StaticResource Line}" />
-    <Setter Property="Foreground" Value="{StaticResource Ink}" />
+    <Setter Property="Background" Value="{DynamicResource InputSurface}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+    <Setter Property="CaretBrush" Value="{DynamicResource Ink}" />
     <Setter Property="Padding" Value="10,7" />
     <Setter Property="MinHeight" Value="34" />
     <Setter Property="TextWrapping" Value="Wrap" />
-    <Style.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="BorderBrush" Value="{StaticResource Focus}" /></Trigger></Style.Triggers>
+    <Style.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="BorderBrush" Value="{DynamicResource Focus}" /></Trigger></Style.Triggers>
+  </Style>
+  <Style TargetType="PasswordBox">
+    <Setter Property="Background" Value="{DynamicResource InputSurface}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+    <Setter Property="CaretBrush" Value="{DynamicResource Ink}" />
+    <Setter Property="Padding" Value="10,7" />
+  </Style>
+  <Style TargetType="CheckBox">
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+  </Style>
+  <Style TargetType="ListBox">
+    <Setter Property="Background" Value="{DynamicResource InputSurface}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
   </Style>
   <Style TargetType="ComboBox">
     <Setter Property="Padding" Value="9,7" />
     <Setter Property="MinHeight" Value="34" />
-    <Setter Property="Foreground" Value="{StaticResource Ink}" />
-    <Setter Property="BorderBrush" Value="{StaticResource Line}" />
-    <Setter Property="Background" Value="White" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+    <Setter Property="Background" Value="{DynamicResource Surface}" />
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="ComboBox">
@@ -73,7 +95,7 @@
                   <ToggleButton.Template>
                     <ControlTemplate TargetType="ToggleButton">
                       <Border Background="Transparent" Padding="10,0">
-                        <TextBlock Text="⌄" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="16" Foreground="#39766D" />
+                        <TextBlock Text="⌄" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="16" Foreground="{DynamicResource InputGlyph}" />
                       </Border>
                     </ControlTemplate>
                   </ToggleButton.Template>
@@ -84,7 +106,7 @@
               </Grid>
             </Border>
             <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" Focusable="False">
-              <Border Background="White" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7" Padding="3" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
+              <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="7" Padding="3" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
                 <ScrollViewer MaxHeight="280" CanContentScroll="True"><ItemsPresenter /></ScrollViewer>
               </Border>
             </Popup>
@@ -94,7 +116,7 @@
               <Setter TargetName="Selection" Property="Visibility" Value="Collapsed" />
               <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible" />
             </Trigger>
-            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Focus}" /></Trigger>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{DynamicResource Focus}" /></Trigger>
             <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Frame" Property="Opacity" Value="0.55" /></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -103,6 +125,63 @@
   </Style>
   <Style TargetType="ComboBoxItem">
     <Setter Property="Padding" Value="9,6" />
-    <Setter Property="Foreground" Value="{StaticResource Ink}" />
+    <Setter Property="Foreground" Value="{DynamicResource Ink}" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ComboBoxItem">
+          <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" CornerRadius="4">
+            <ContentPresenter />
+          </Border>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsHighlighted" Value="True"><Setter Property="Background" Value="{DynamicResource SelectionSurface}" /></Trigger>
+    </Style.Triggers>
+  </Style>
+  <Style x:Key="ScrollPageButton" TargetType="RepeatButton">
+    <Setter Property="Focusable" Value="False" />
+    <Setter Property="IsTabStop" Value="False" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="RepeatButton"><Border Background="Transparent" /></ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+  <Style TargetType="ScrollBar">
+    <Setter Property="Background" Value="{DynamicResource Page}" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ScrollBar">
+          <Border Background="{TemplateBinding Background}">
+            <Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}">
+              <Track.DecreaseRepeatButton>
+                <RepeatButton x:Name="DecreasePage" Style="{StaticResource ScrollPageButton}" Command="ScrollBar.PageLeftCommand" />
+              </Track.DecreaseRepeatButton>
+              <Track.Thumb>
+                <Thumb>
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                      <Border Background="{DynamicResource ScrollThumb}" CornerRadius="4" Margin="3" />
+                    </ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+              <Track.IncreaseRepeatButton>
+                <RepeatButton x:Name="IncreasePage" Style="{StaticResource ScrollPageButton}" Command="ScrollBar.PageRightCommand" />
+              </Track.IncreaseRepeatButton>
+            </Track>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="Orientation" Value="Vertical">
+              <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="True" />
+              <Setter TargetName="DecreasePage" Property="Command" Value="ScrollBar.PageUpCommand" />
+              <Setter TargetName="IncreasePage" Property="Command" Value="ScrollBar.PageDownCommand" />
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
   </Style>
 </ResourceDictionary>

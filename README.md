@@ -15,6 +15,10 @@ Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息
 
 使用 Anywhere Labs DSH Desktop 时，在 Webrige 里选「DeepSeek Harness」引擎。Webrige 会尝试通过开始菜单发现自定义目录里的安装，也可在「模型与推理 → 高级设置 → 选择引擎程序」手动选择 `DSH Desktop.exe`。
 
+桌面端左下角有「检查更新」和「赞助」。顶部的铃铛用于查看公告，月亮和太阳用于手动切换深色和浅色主题，Webrige 会记住选择。发现新版本或新公告时，弹窗出现在顶部栏下方。点「立即更新」会下载并校验官方安装包，然后打开安装向导。「赞助」会打开项目作者的爱发电页面。
+
+维护者可以在主分支的 [announcements.json](announcements.json) 设置一条公告。填写唯一的 `id`、标题 `title` 和纯文本正文 `body`。发新公告时更换 `id`，撤下公告时将文件内容改为 `{}`。
+
 ## 从源码构建
 
 在 Windows x64 上准备 Inno Setup、.NET 10 SDK、Node.js 24.22.3，以及带有微信桥接依赖的 Python 3.12 x64 运行目录。Python 依赖清单见 [requirements.txt](transport-source/bridge/requirements.txt)，WeChat Auto 的固定源码与哈希在 vendor 目录内。
