@@ -492,6 +492,7 @@ class ConversationService:
         self.turn_control = None
         self.exchange = None
         self.mention_followups = {}
+        self.route_notices = {}
         self.catalog_requests = queue.SimpleQueue()
 
     def active(self, settings=None):
@@ -506,6 +507,7 @@ class ConversationService:
         self.last_heartbeat = None
         with self.turn_lock:
             self.mention_followups.clear()
+            self.route_notices.clear()
         self.wake.set()
 
     def accepts_bridge(self, settings):
@@ -607,6 +609,21 @@ class ConversationService:
                 pending['event'].set()
             return True
 
+    def note_skipped_route(self, account, chat, title, sender_restricted):
+        reason = 'sender_restricted' if sender_restricted else 'unconnected'
+        key = account, chat, reason
+        with self.turn_lock:
+            now = time.monotonic()
+            if now - self.route_notices.get(key, float('-inf')) < 300:
+                return
+            self.route_notices.pop(key, None)
+            if len(self.route_notices) >= 256:
+                self.route_notices.pop(next(iter(self.route_notices)))
+            self.route_notices[key] = now
+        label = clean(title, 80) or '这个微信会话'
+        detail = '发言人不在会话的允许名单内。' if sender_restricted else '会话未接入或已暂停，可在「微信桥接」管理。'
+        self.emit('log', stage='input_route', status=reason, message=f'收到「{label}」的消息。{detail}')
+
     def receive(self, data):
         chat, sender = (clean(data.get(key), 180) for key in ('chat_id', 'sender_id'))
         source = clean(data.get('msg_id'), 380)
@@ -625,6 +642,9 @@ class ConversationService:
             return
         rule = self.active(settings).get(chat)
         if not rule or (rule.get('sender') and rule['sender'] != sender):
+            self.note_skipped_route(account, chat, data.get('chat_title'), bool(rule))
+            return
+        if data.get('route_probe') is True:
             return
         pat = data.get('message_kind') == 'pat'
         if pat and settings.get('patEnabled') is not True:
@@ -1257,8 +1277,12 @@ class ConversationService:
                 return 409, {'ok': False}
             ready = data.get('listener') is True
             self.last_heartbeat = time.monotonic()
+            bridge_elevated = data.get('bridge_elevated')
+            wechat_pid = data.get('wechat_pid')
             health = {'account': account, 'accountDir': directory, 'accountName': clean(data.get('account_nick'), 100),
                       'windowVerified': data.get('account_ok') is True, 'uiaReady': data.get('uia') is True,
+                      'bridgeElevated': bridge_elevated if type(bridge_elevated) is bool else None,
+                      'wechatPid': wechat_pid if data.get('account_ok') is True and type(wechat_pid) is int and wechat_pid > 0 else 0,
                       'windowState': clean(data.get('window'), 180), 'accountReason': clean(data.get('account_why'), 200),
                       'ffmpeg': data.get('ffmpeg') is True,
                       'windowHandle': data.get('window_hwnd') if type(data.get('window_hwnd')) is int else 0}
@@ -1313,6 +1337,7 @@ class ConversationService:
                             'uia_editor_changed': '发送准备期间微信窗口、输入框或剪贴板状态发生变化，本次未粘贴。',
                             'uia_gate_changed': '发送前核对发现账号、目标或权限变化，本次未发送。',
                             'uia_foreground_lost': '需要前台的发送阶段微信没有保持前台，本次未发送。',
+                            'uia_tree_not_ready': '微信聊天控件尚未就绪。请在所选微信账号打开一个聊天，再点「UIA 自检」。',
                             'keyboard_gate_changed': '键盘兜底发送前的核对没有通过，本次未发送。',
                             'ocr_gate_changed': '兜底发送前的核对没有通过，本次未发送。',
                         }

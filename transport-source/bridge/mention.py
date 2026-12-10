@@ -69,6 +69,14 @@ def _mentioned_tokens(text: str) -> List[str]:
     return tokens
 
 
+def addressed_at_start(content, names: Iterable[str]) -> bool:
+    text = normalize(content)
+    return text.startswith("@") and any(
+        re.match(r"@\s*" + re.escape(normalize(name)) + _AT_END, text)
+        for name in build_names(names)
+    )
+
+
 def analyze(content, names: Iterable[str], group_title: str = "") -> dict:
     """解析一条群消息里的 @ 信息。
 

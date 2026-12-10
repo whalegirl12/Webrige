@@ -15,6 +15,10 @@ import sys
 import time
 from zipfile import ZipFile, ZIP_DEFLATED
 
+# The embedded Python's ._pth excludes the script directory in --uia mode.
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from acp_client import find_harness, harness_home
 from codex_client import find_codex
 from desktop_client import APPS, installed_app
@@ -75,6 +79,73 @@ def run_uia(health, selected):
         return {'ok': False, 'detail': 'UIA 检查失败或超时，请展开微信主窗口再试。'}
 
 
+def read_wechat_elevation(bound_pid):
+    """Read the bound process token, or preflight a single visible WeChat process."""
+    if os.name != 'nt':
+        return None
+    import psutil
+    import pywintypes
+    import win32api
+    import win32con
+    import win32gui
+    import win32process
+    import win32security
+
+    def session(pid):
+        value = ctypes.c_ulong()
+        return value.value if ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(value)) else None
+
+    current = session(os.getpid())
+    if current is None:
+        return None
+
+    def wechat_process(pid):
+        try:
+            return session(pid) == current and psutil.Process(pid).name().casefold() in {'weixin.exe', 'wechat.exe'}
+        except (OSError, psutil.Error):
+            return False
+
+    def candidate(hwnd, pids):
+        if win32gui.IsWindowVisible(hwnd) and not win32gui.GetWindow(hwnd, win32con.GW_OWNER):
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            if pid not in pids and wechat_process(pid):
+                pids.add(pid)
+
+    try:
+        if bound_pid:
+            if not wechat_process(bound_pid):
+                return None
+            pid = bound_pid
+        else:
+            candidates = set()
+            win32gui.EnumWindows(candidate, candidates)
+            if len(candidates) != 1:
+                return None
+            pid = candidates.pop()
+        process = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            token = win32security.OpenProcessToken(process, win32con.TOKEN_QUERY)
+            try:
+                return bool(win32security.GetTokenInformation(token, win32security.TokenElevation))
+            finally:
+                token.Close()
+        finally:
+            process.Close()
+    except (OSError, pywintypes.error):
+        return None
+
+
+def wechat_permission_check(bridge_elevated, wechat_elevated, preflight):
+    labels = {True: '管理员权限', False: '普通权限', None: '未确认'}
+    compatible = None if bridge_elevated is None or wechat_elevated is None else bridge_elevated or not wechat_elevated
+    detail = f'微信：{labels[wechat_elevated]} · 桥接：{labels[bridge_elevated]}'
+    if compatible is False:
+        detail += '。微信权限更高，Windows 可能拦截界面操作。请用普通权限重新打开微信。'
+    if preflight:
+        detail += '（按 Webrige 启动权限预检）'
+    return {'name': '微信桥接权限', 'ok': compatible, 'detail': detail}
+
+
 def path_info(install, state):
     result = []
     for label, path in (('安装目录', install), ('数据目录', state), ('程序设置', state / 'settings.json'),
@@ -117,11 +188,13 @@ def snapshot(install, state, settings, health, last_seen, ready, uptime, port):
         except Exception:
             missing.append(module)
     add('Python 依赖', not missing, '可以加载 ' + str(len(REQUIRED_MODULES)) + ' 个核心依赖。' if not missing else '加载失败：' + '、'.join(missing))
-    admin = bool(os.name == 'nt' and ctypes.windll.shell32.IsUserAnAdmin())
-    add('管理员权限', admin, 'Webrige 以管理员权限运行。' if admin else 'Webrige 以普通权限运行。若微信以管理员权限运行，系统会拦截 UIA 输入。')
+    verified = matching and health.get('windowVerified')
+    bound_pid = health.get('wechatPid', 0) if verified else 0
+    bridge_elevated = health.get('bridgeElevated') if online else bool(
+        os.name == 'nt' and ctypes.windll.shell32.IsUserAnAdmin())
+    rows.append(wechat_permission_check(bridge_elevated, read_wechat_elevation(bound_pid), not online))
     window = health.get('windowState') if matching else ''
     add('微信窗口', window in {'可见', '已最小化'}, window or '尚未收到所选账号的窗口状态。')
-    verified = matching and health.get('windowVerified')
     reason = health.get('accountReason') if matching else ''
     account = health.get('accountName') or selected
     add('微信账号', verified, (account + ' · ' + (reason or '窗口归属已核验')) if verified else
@@ -179,6 +252,7 @@ def log_files(state):
     core = sorted((state / 'diagnostics').glob('webrige-*.jsonl'))[-3:]
     data = state / 'transport/data'
     bridge = sorted(data.glob('transport.log*'), key=lambda p: (p.name != 'transport.log', p.name))[:3]
+    bridge += sorted(data.glob('bridge.log*'))[:3]
     bridge = bridge + [data / name for name in ('transport-boot.log', 'bridge-crash.log',
                                                    'bridge-hang.log', 'uia-fault.log', 'uia-selftest.log')]
     return [(path, source) for files, source in ((core, '内核'), (bridge, '桥接')) for path in files if path.is_file()]

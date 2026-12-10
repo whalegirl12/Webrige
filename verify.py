@@ -265,6 +265,121 @@ class DesktopDraftVerification(unittest.TestCase):
 
 
 class WeChatSendVerification(unittest.TestCase):
+    def test_zstd_mentions_prefer_account_ids_and_only_fall_back_at_start(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+        import zstandard
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        with patch.object(sys, 'path', [bridge, *sys.path]):
+            metadata = import_module('mention_meta')
+            db = Mock()
+            message = {'shard': 'message_0', 'local_id': 1}
+            compressor = zstandard.ZstdCompressor(write_content_size=False)
+
+            def check(xml, text, encoding='utf-8'):
+                db._run_msg_query.return_value = [{'shard': 'message_0', 'source': compressor.compress(xml.encode(encoding))}]
+                return metadata.group_addressed(db, 'group@chatroom', message, text, {'wxid_self'}, lambda: ['机器人'])
+
+            self.assertTrue(check('<atuserlist>wxid_self</atuserlist>', '@群昵称 你好'))
+            self.assertTrue(check('<atuserlist>wxid_self</atuserlist>', '@群昵称 你好', 'utf-16-le'))
+            self.assertTrue(check(' ' * 10_000 + '<atuserlist>wxid_self</atuserlist>', '@群昵称 你好'))
+            self.assertFalse(check('<atuserlist>wxid_self</atuserlist>' + ' ' * (4 * 1024 * 1024), '@群昵称 你好'))
+            self.assertFalse(check('<atuserlist>wxid_other</atuserlist>', '@机器人 你好'))
+            self.assertFalse(check('<atuserlist></atuserlist>', '@机器人 你好'))
+            self.assertTrue(check('<msgsource/>', '＠机器人 你好'))
+            self.assertFalse(check('<msgsource/>', '有人提到 @机器人 你好'))
+            self.assertFalse(check('<msgsource/>', '@机器人甲 你好'))
+
+    def test_newly_discovered_conversation_keeps_first_live_message(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        chat = 'new@chatroom'
+        with patch.object(sys, 'path', [bridge, *sys.path]):
+            listener_module = import_module('live_listener')
+            db = Mock()
+            db.get_sessions.side_effect = [[], [{'username': chat}], [{'username': chat}]]
+            db._run_msg_query.side_effect = lambda user, build: build([])
+            db._shard_rows.return_value = [{'sort_seq': 9001}]
+            message = {'sort_seq': 9001}
+            db.get_new_messages.side_effect = [[message], []]
+            listener = listener_module.LiveListener(db, 7, watermark_file='')
+            listener.add_all(Mock())
+            with patch.object(listener, '_dispatch') as dispatch:
+                listener._poll_once()
+                listener._poll_once()
+            db._run_msg_query.assert_called_once()
+            self.assertEqual([call.kwargs['since_seq'] for call in db.get_new_messages.call_args_list], [9000, 9001])
+            dispatch.assert_called_once_with(chat, [message])
+
+    def test_foreground_reply_recovers_a_cold_window_before_input(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+        import uiautomation as auto
+        from uiautomation.uiautomation import _AutomationClient
+        from wechatauto import uia_driver
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        engine = Mock(WEBRIGE_NATIVE_UIA=True)
+        engine.uia_boot.tree_state.side_effect = ['shell', 'ok']
+        runtime = Mock(ACCOUNT={'hwnd': 42})
+        runtime.aliases_for.return_value = ['实验']
+        runtime.restore_native_uia_window.return_value = True
+        runtime.force_send_foreground.return_value = True
+        operation = Mock(effect_started=False)
+        shell, restored = Mock(), Mock()
+        shell.Element.FindFirst.return_value = None
+        restored.Element.FindFirst.side_effect = [None, object()]
+        editor = Mock(ControlType=auto.ControlType.EditControl)
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules, {'engine': engine}):
+            sender = import_module('sender_mixin')
+            with (patch.object(sender, 'G', engine),
+                  patch('send_attempt.bind_runtime_identity', return_value=True),
+                  patch.object(auto, 'ControlFromHandle', side_effect=[shell, restored]),
+                  patch.object(_AutomationClient, 'instance'),
+                  patch.object(auto.Control, 'CreateControlFromElement', return_value=editor),
+                  patch.object(uia_driver, 'WeChatUIA') as driver):
+                driver.return_value.open_chat.return_value = True
+                sender.SenderMixin.foreground_reply(runtime, '正文', '实验', 'group@chatroom', operation)
+        runtime.restore_native_uia_window.assert_called_once_with()
+        driver.return_value.open_chat.assert_called_once_with(['实验'])
+        runtime._require_chat_identity.assert_called_once()
+        runtime.send_verified_uia_text.assert_called_once()
+        runtime.try_visual_reply.assert_not_called()
+
+    def test_native_heartbeat_checks_controls_on_the_verified_window(self):
+        from importlib import import_module
+        from unittest.mock import Mock
+
+        bridge = str(ROOT / 'transport-source/bridge')
+        engine = Mock(WEBRIGE_NATIVE_UIA=True, WEBRIGE_REQUIRE_WINDOW_OWNERSHIP=True, SEND_STATE={})
+        engine.uia_boot.tree_state.side_effect = ['ok', 'shell']
+        runtime = Mock(bot_url='http://localhost/webhook/wechat',
+                       ACCOUNT={'verified': True, 'hwnd': 42, 'pid': 17})
+        runtime.foreground_is_moments.side_effect = [False, True, True, False]
+        runtime.selected_window_ready.return_value = True
+        runtime.wechat_window_alive.return_value = True
+        ticks = iter(range(4))
+
+        def next_tick(_):
+            tick = next(ticks)
+            if tick == 1:
+                runtime.ACCOUNT.update(hwnd=44, pid=19)
+            if tick == 3:
+                raise StopIteration
+
+        engine.time.sleep.side_effect = next_tick
+        with patch.object(sys, 'path', [bridge, *sys.path]), patch.dict(sys.modules, {'engine': engine}):
+            loop = import_module('loop_mixin')
+            with patch.object(loop, 'G', engine), self.assertRaises(StopIteration):
+                loop.LoopMixin.bridge_heartbeat(runtime)
+        payloads = [request.kwargs['json'] for request in engine.LOCAL_HTTP.post.call_args_list]
+        self.assertEqual([(row['wechat_pid'], row['uia']) for row in payloads],
+                         [(17, True), (17, True), (19, False), (19, False)])
+        self.assertEqual([probe.args[0] for probe in engine.uia_boot.tree_state.call_args_list], [42, 44])
+
     def test_foreground_reply_uses_verified_editor_or_visual_fallback(self):
         from importlib import import_module
         from unittest.mock import Mock
@@ -823,8 +938,10 @@ class Verification(unittest.TestCase):
         contacts = [item for event, item in self.events if event == 'contacts']
         self.assertEqual(contacts, [{'account': second, 'accountDir': second_dir, 'items': [{'wxid': 'new-only'}]}])
         heartbeat = {'account': second_dir, 'account_wxid': second, 'listener': True,
-                     'account_ok': True, 'uia': True}
+                     'account_ok': True, 'uia': True, 'bridge_elevated': False, 'wechat_pid': 4321}
         self.request('/api/bridge/heartbeat', heartbeat, token='second-transport')
+        self.assertIs(self.service.bridge_health['bridgeElevated'], False)
+        self.assertEqual(self.service.bridge_health['wechatPid'], 4321)
         item = self.request('/api/reminders/due', token='second-transport')['items'][0]
         self.assertEqual(item['text'], '新账号待发')
         self.request('/api/reminders/ack', {'id': item['id'], 'ok': True}, token='second-transport')
@@ -868,6 +985,33 @@ class Verification(unittest.TestCase):
         self.assertNotIn(secret, ''.join(texts))
         self.assertIn('failed', ''.join(texts))
 
+    def test_bridge_traceback_is_retained_in_local_logs(self):
+        from io import StringIO
+        from unittest.mock import Mock
+        from diagnostics import export_logs, log_entries
+        from webrige import BridgeSupervisor
+
+        data = self.directory / 'transport' / 'data'
+        data.mkdir(parents=True)
+        child = Mock(stdout=StringIO('WEBRIGE: 启动\nTraceback (most recent call last):\nRuntimeError: fixture\n'))
+        owner = Mock()
+        with patch('webrige.configure_bridge_log'):
+            supervisor = BridgeSupervisor(owner, self.directory, 7000)
+            supervisor._watch(child, self.directory / 'stop')
+        owner.emit.assert_called_once_with('log', stage='transport', message='启动')
+        self.assertTrue(any('RuntimeError: fixture' in row['text'] for row in log_entries(self.directory)))
+        with ZipFile(export_logs(self.directory, {'runtime': 'fixture', 'items': [], 'paths': []}, False)) as archive:
+            self.assertNotIn(b'RuntimeError', archive.read('bridge/bridge.log'))
+
+    def test_unconnected_chat_is_reported_once_without_creating_a_turn(self):
+        for msg_id in ('a', 'b'):
+            self.incoming(chat_id='unpaired', chat_title='新会话', msg_id=msg_id)
+        logs = [item for event, item in self.events if event == 'log' and item.get('status') == 'unconnected']
+        self.assertEqual(len(logs), 1)
+        self.assertIn('新会话', logs[0]['message'])
+        self.assertEqual(self.store.history(self.account, 'unpaired'), [])
+        self.assertEqual(self.request('/api/reminders/due')['items'], [])
+
     def test_diagnostics_uses_the_selected_desktop_engine(self):
         from diagnostics import snapshot
 
@@ -880,6 +1024,18 @@ class Verification(unittest.TestCase):
                 self.assertIn(label, checks['模型引擎']['detail'])
                 self.assertIs(checks['模型账号']['ok'], None if exists else False)
                 self.assertIn(label, checks['模型账号']['detail'])
+
+    def test_wechat_bridge_permissions_only_flag_a_higher_wechat_process(self):
+        from diagnostics import wechat_permission_check
+
+        for bridge, wechat, expected in ((False, False, True), (True, True, True),
+                                         (True, False, True), (False, True, False),
+                                         (False, None, None), (None, True, None)):
+            with self.subTest(bridge=bridge, wechat=wechat):
+                row = wechat_permission_check(bridge, wechat, False)
+                self.assertIs(row['ok'], expected)
+                self.assertEqual('微信权限更高' in row['detail'], expected is False)
+        self.assertIn('预检', wechat_permission_check(False, False, True)['detail'])
 
     def test_account_discovery_includes_logged_in_profiles_in_different_roots(self):
         from wechat_accounts import discover

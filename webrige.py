@@ -4,6 +4,8 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
 import json
+from logging import Formatter, INFO, LogRecord
+from logging.handlers import RotatingFileHandler
 import platform
 from pathlib import Path
 import os
@@ -24,7 +26,8 @@ from desktop_client import APPS, installed_app
 from engines import EngineRouter
 from media_features import asr_runtime, sync_voice
 from wechat_accounts import account_directory, discover
-from diagnostics import export_logs, log_entries, run_uia, snapshot
+from diagnostics import LOG_LIMIT, export_logs, log_entries, run_uia, snapshot
+from bridge_log import configure as configure_bridge_log, redact_secrets, scrub
 
 
 def emit(event, **fields):
@@ -119,6 +122,8 @@ class BridgeSupervisor:
         self.current = None
         self.lock = threading.Lock()
         self.last_auto_restart = float('-inf')
+        self.output_log = root / 'transport' / 'data' / 'bridge.log'
+        configure_bridge_log(log_file=str(self.output_log))
 
     def status(self, state, message):
         self.service.ready = state == 'running'
@@ -145,9 +150,17 @@ class BridgeSupervisor:
         threading.Thread(target=self._watch, args=(child, stop_file), daemon=True).start()
 
     def _watch(self, child, stop_file):
-        for line in child.stdout:
-            if line.startswith('WEBRIGE: '):
-                self.service.emit('log', stage='transport', message=line[9:].strip())
+        output = RotatingFileHandler(self.output_log, maxBytes=LOG_LIMIT, backupCount=2, encoding='utf-8', delay=True)
+        output.setFormatter(Formatter('%(asctime)s %(message)s'))
+        try:
+            for line in child.stdout:
+                line = scrub(redact_secrets(line.rstrip('\r\n')))
+                if line:
+                    output.handle(LogRecord('bridge', INFO, '', 0, line, (), None))
+                if line.startswith('WEBRIGE: '):
+                    self.service.emit('log', stage='transport', message=line[9:].strip())
+        finally:
+            output.close()
         exit_code = child.wait()
         child.stdout.close()
         with self.lock:

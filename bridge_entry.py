@@ -39,7 +39,7 @@ bridge.WEBRIGE_REQUIRE_WINDOW_OWNERSHIP = True
 # belong to this user's Webrige directory instead.
 bridge.CONFIG_PATH = str(DATA / 'config.json')
 bridge.bridge_config.configure(ROOT, bridge.CONFIG_PATH)
-bridge.bridge_log.configure(log_file=str(DATA / 'transport.log'), boot_log=str(DATA / 'transport-boot.log'), level='error')
+bridge.bridge_log.configure(log_file=str(DATA / 'transport.log'), boot_log=str(DATA / 'transport-boot.log'), level='info')
 bridge.ROOT = str(DATA.parent)
 bridge.CONFIG_MTIME_AT_START = os.path.getmtime(bridge.CONFIG_PATH)
 bridge.LOG_FILE = str(DATA / 'transport.log')
@@ -64,6 +64,11 @@ moments.MomentsReader = DisabledMoments
 
 
 class WebrigeBridge(BridgeRuntime):
+    def make_listener(self, listener_type):
+        from live_listener import LiveListener
+
+        return LiveListener(self.db, bridge.START_TS, interval=0.4)
+
     def _pat_feature_on(self):
         return settings_at(SETTINGS).get('patEnabled') is True
 
@@ -154,6 +159,7 @@ class WebrigeBridge(BridgeRuntime):
         if group:
             content = bridge._GROUP_SENDER_PREFIX_RE.sub('', content, count=1).strip()
         attachment = None
+        route_probe = False
         kind = self.attachment_kind(msg)
         if pat_event:
             names = self._pat_self_names(chat)
@@ -164,10 +170,11 @@ class WebrigeBridge(BridgeRuntime):
             content = '对方在微信里拍了拍你。'
         elif kind or msg.get('type') in ('语音', '表情', '动画表情'):
             if not rule or not rule.get('enabled', True) or (rule.get('sender') and rule['sender'] != sender):
+                route_probe = True
+                content = '收到未开放处理的微信媒体消息。'
+            elif not kind and mention_required:
                 return
-            if not kind and mention_required:
-                return
-            if kind:
+            elif kind:
                 try:
                     attachment = self.get_attachment(msg, kind)
                 except (OSError, RuntimeError, ValueError):
@@ -196,12 +203,13 @@ class WebrigeBridge(BridgeRuntime):
         display = self.db.get_nickname(sender) or '微信联系人'
         if not pat_event and bridge.is_system_notice(chat, display, content):
             return
-        mention = bool(group and not pat_event and '@' in content
-                       and bridge.mention_meta.self_mentioned(self.db, chat, msg, self.self_identity_ids()) is True)
+        mention = bool(group and not pat_event and ('@' in content or '＠' in content) and bridge.mention_meta.group_addressed(
+            self.db, chat, msg, content, self.self_identity_ids(), lambda: self._pat_self_names(chat)))
         payload = {'account_id': self.db.wxid, 'chat_id': chat, 'sender_id': sender, 'senderName': display,
                    'text': content, 'at_me': bool(mention),
                    'message_kind': 'pat' if pat_event else 'text' if msg.get('type') == '文本' else 'other',
                    'attachment': attachment, 'attachment_only': bool(kind), 'attachment_kind': kind,
+                   'route_probe': route_probe,
                    'chat_title': self.display_name(chat),
                    'created_at': msg.get('create_time'),
                    'msg_id': '%s:%s:%s' % (chat, msg.get('shard') or '', msg['local_id'])}

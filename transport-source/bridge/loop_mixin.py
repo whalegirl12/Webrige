@@ -341,17 +341,35 @@ class LoopMixin:
         gate_logged = False
         hb_misses = 0
         background_uia_paused = False
+        try:
+            import ctypes
+            bridge_elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except (AttributeError, OSError):
+            bridge_elevated = None
+        native_window = (0, 0)
+        native_ready = False
         while True:
             try:
                 resting = False
                 uia_now = None
-                if self.foreground_is_moments():
+                if getattr(G, 'WEBRIGE_NATIVE_UIA', False):
+                    busy = G.SEND_STATE.get('active') or self.foreground_is_moments()
+                    selected = self.ACCOUNT.get('verified') if busy else self.selected_window_ready()
+                    if selected and self.ACCOUNT.get('verified') and self.wechat_window_alive():
+                        hwnd = int(self.ACCOUNT.get('hwnd') or 0)
+                        window = hwnd, int(self.ACCOUNT.get('pid') or 0)
+                    else:
+                        window = (0, 0)
+                    if window != native_window:
+                        native_window, native_ready = window, False
+                    if not busy and window[0] and G.uia_boot is not None:
+                        try:
+                            native_ready = G.uia_boot.tree_state(window[0], timeout=0.6, account_window=True) == 'ok'
+                        except Exception:
+                            native_ready = False
+                    uia_now = native_ready
+                elif self.foreground_is_moments():
                     uia_now = self.UIA_CACHE.get('u') is not None
-                elif getattr(G, 'WEBRIGE_NATIVE_UIA', False):
-                    if not G.SEND_STATE.get('active'):
-                        self.selected_window_ready()
-                    available = self.wechat_window_alive()
-                    uia_now = bool(available and getattr(self.gui, '_uia', None))
                 elif not resting and G.SEND_STATE.get('active'):
                     G.log('心跳跳过预热（正在发送中）')
                     uia_now = self.UIA_CACHE.get('u') is not None
@@ -399,6 +417,8 @@ class LoopMixin:
                 payload = {'platform': 'wechat', 'uia': uia_now, 'rest': resting, 'listener': self.listener_alive(), 'ffmpeg': self.ffmpeg_available(), 'account': self.db.account, 'account_wxid': self.db.wxid, 'account_nick': self._self_nick, 'account_ok': bool(self.ACCOUNT.get('verified')), 'account_why': str(self.ACCOUNT.get('why') or ''), 'account_guard': bool(G.ACCOUNT_GUARD), 'window': self.wechat_window_state()}
                 if getattr(G, 'WEBRIGE_REQUIRE_WINDOW_OWNERSHIP', False) and payload['account_ok']:
                     payload['window_hwnd'] = int(self.ACCOUNT.get('hwnd') or 0)
+                    payload['wechat_pid'] = int(self.ACCOUNT.get('pid') or 0)
+                payload['bridge_elevated'] = bridge_elevated
                 headers = {'x-whale-bridge': '1'}
                 if self.token:
                     headers['x-bot-token'] = self.token

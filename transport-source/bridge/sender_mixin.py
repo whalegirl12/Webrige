@@ -227,7 +227,7 @@ class SenderMixin:
         return handled
 
     def foreground_reply(self, text, name, username, operation):
-        """Use the selected foreground window directly, without driver recovery."""
+        """Prepare the verified foreground window before attempting a single send."""
         import uiautomation as auto
         from uiautomation.uiautomation import _AutomationClient
         from wechatauto.uia_driver import CHAT_INPUT_AID, WeChatUIA
@@ -237,6 +237,7 @@ class SenderMixin:
         if not hwnd or not operation.reserve('uia') or not bind_runtime_identity(operation, self, username):
             return False
         aliases = self.aliases_for(username, name) if username else [name]
+        failure = 'foreground_chat_unavailable'
         try:
             root = auto.ControlFromHandle(hwnd)
             client = _AutomationClient.instance().IUIAutomation
@@ -246,11 +247,33 @@ class SenderMixin:
                 editor = auto.Control.CreateControlFromElement(element) if element else None
                 return editor if editor is not None and editor.ControlType == auto.ControlType.EditControl else None
 
-            if composer() is not None:
+            editor_ready = composer() is not None
+            can_open = editor_ready
+            if not editor_ready and getattr(G, 'WEBRIGE_NATIVE_UIA', False) is True and G.uia_boot is not None:
+                state = G.uia_boot.tree_state(hwnd, timeout=0.6, account_window=True)
+                if state == 'shell':
+                    failure = 'uia_tree_not_ready'
+                if state == 'shell' and operation.reserve('uia_window_restore'):
+                    if (self.restore_native_uia_window()
+                            and self.force_send_foreground(lambda: True, require_foreground=True)
+                            and hwnd == self.ACCOUNT.get('hwnd')
+                            and bind_runtime_identity(operation, self, username)):
+                        root = auto.ControlFromHandle(hwnd)
+                        state = G.uia_boot.tree_state(hwnd, timeout=1.0, account_window=True)
+                        editor_ready = composer() is not None
+                        G.log('[delivery] stage=uia_window_restore result=%s' %
+                              ('ready' if editor_ready or state == 'ok' else 'not_ready'))
+                    else:
+                        state = 'unreachable'
+                can_open = editor_ready or state == 'ok'
+                if can_open:
+                    failure = 'foreground_chat_unavailable'
+
+            if can_open and operation.can_continue():
                 driver = WeChatUIA(hwnd=hwnd)
                 driver._win = root
                 driver._chat_input = composer
-                if driver.current_chat() in aliases or driver.open_chat(aliases):
+                if ((editor_ready and driver.current_chat() in aliases) or driver.open_chat(aliases)) and composer() is not None:
                     self._require_chat_identity(driver, name, aliases, '前台 UIA')
                     return self.send_verified_uia_text(driver, text, name, username, aliases, operation)
         except (G.ChatIdentityError, G.DraftDirtyError):
@@ -259,7 +282,7 @@ class SenderMixin:
             G.log('前台输入框查询中断：', type(exc).__name__)
         if operation.effect_started:
             return operation.result.handled
-        return self.try_visual_reply(text, name, username, operation, 'foreground_chat_unavailable')
+        return self.try_visual_reply(text, name, username, operation, failure)
 
     def uia_send(self, text, who, username='', *, require_foreground=False, refresh=False):
         """UIA 单次不透明调用；True 表示已处理，不等于确认送达。"""

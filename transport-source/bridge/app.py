@@ -14,6 +14,9 @@ from loop_mixin import LoopMixin
 
 class BridgeRuntime(AccountMixin, WindowMixin, SenderMixin, StickerMixin, VoiceMixin, ReceiverMixin, LoopMixin):
 
+    def make_listener(self, listener_type):
+        return listener_type(self.db, interval=0.4)
+
     def start(self):
         G.boot('进入 main()')
         if '--list-accounts' in G.sys.argv:
@@ -294,7 +297,7 @@ class BridgeRuntime(AccountMixin, WindowMixin, SenderMixin, StickerMixin, VoiceM
               % (G.PIPELINE_WORKERS, G.MESSAGE_SETTLE_MS, G.GROUP_MAX_BATCH_WAIT_MS))
         G.threading.Thread(target=self.sticker_test_loop, daemon=True).start()
         G.threading.Thread(target=self.voice_test_loop, daemon=True, name='voice-send-test').start()
-        self.listener = Listener(self.db, interval=0.4)
+        self.listener = self.make_listener(Listener)
         self.listener.add_all(self.on_message)
         self.listener.start()
         self.BATTERY_SENT = {'done': False}
