@@ -1,9 +1,0 @@
-/artifacts/
-/stage/
-/stage-*/
-/voice-worker/bin/
-/voice-worker/obj/
-__pycache__/
-*.pyc
-*.tmp
-*.log

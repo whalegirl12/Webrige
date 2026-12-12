@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Webrige · 在微信里，调用电脑上的 AI</title>
+  <meta name="description" content="Webrige 是开源的 Windows 微信桥接工具。用微信和 DeepSeek Harness、Codex、豆包或 WorkBuddy 对话，处理图片和文档，把结果带回原会话。">
+  <meta name="theme-color" content="#94effc">
+  <link rel="canonical" href="https://whalegirl12.github.io/Webrige/">
+  <meta property="og:title" content="Webrige · 在微信里，调用电脑上的 AI">
+  <meta property="og:description" content="在微信发消息、传图片和文档，让电脑上的 AI 处理，再把结果发回原会话。">
+  <meta property="og:image" content="https://whalegirl12.github.io/Webrige/bridge.webp">
+  <link rel="icon" href="w.svg" type="image/svg+xml">
+  <link rel="preload" as="image" href="bridge.webp">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body id="top">
+  <svg hidden xmlns="http://www.w3.org/2000/svg">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z" fill="currentColor"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path d="M1 1h10v10H1zM13 1h10v10H13zM1 13h10v10H1zM13 13h10v10H13z" stroke="none" fill="currentColor"/></symbol>
+    <symbol id="doc" viewBox="0 0 24 24"><path d="M14 2H5a1 1 0 0 0-1 1v18a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8ZM14 2v6h6M8 13h8m-8 4h6"/></symbol>
+    <symbol id="scan" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5M7 8h10M7 12h10M7 16h6"/></symbol>
+    <symbol id="talk" viewBox="0 0 24 24"><path d="M9 17H7l-5 4 1.5-6A8 8 0 1 1 18 9M13 20a6 6 0 1 1 8.5-2L22 22l-4-1a6 6 0 0 1-5-1Z"/></symbol>
+  </svg>
+  <div class="sky">
+    <header class="wrap">
+      <a class="brand" href="#top"><img src="w.svg" alt="" width="38" height="38">Webrige</a>
+      <nav aria-label="主导航" id="links">
+        <a href="#demo">功能演示</a>
+        <a href="#start">快速上手</a>
+        <a href="#faq">常见问题</a>
+        <a href="https://github.com/whalegirl12/Webrige/releases">更新日志<svg class="icon small"><use href="#arrow"/></svg></a>
+      </nav>
+      <a class="github" href="https://github.com/whalegirl12/Webrige"><img src="github.svg" width="21" height="21" alt=""> GitHub</a>
+      <button class="menu" aria-expanded="false" aria-controls="links" aria-label="导航菜单"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+    </header>
+    <div class="intro wrap">
+      <h1>Webrige<svg class="bubble" aria-hidden="true" viewBox="0 0 35 29" shape-rendering="crispEdges">
+        <path fill="#103e50" d="M4 0h20v2h2v2h2v13h-2v2h-2v2H12v2h-2v2H8v2H5v-6H4v-2H2v-2H0V4h2V2h2z"/>
+        <path fill="#fff" d="M4 2h20v2h2v13h-2v2H10v2H8v2H7v-4H4v-2H2V4h2z"/>
+        <path fill="#a4f2eb" d="M2 15h22V4h2v13h-2v2H10v2H8v2H7v-4H4v-2H2z"/>
+        <path fill="#075954" d="M6 9h4v4H6zm6 0h4v4h-4zm6 0h4v4h-4z"/>
+        <path fill="#fff" d="M32 15h1v2h2v1h-2v2h-1v-2h-2v-1h2z"/>
+      </svg></h1>
+      <p class="tagline">在微信里，调用电脑上的 AI</p>
+      <p class="summary">发条消息，传张图，或丢一份文档。<br>Webrige 把任务交给你选的 AI，再把结果发回微信。</p>
+      <div class="actions">
+        <a class="button primary" data-download href="https://github.com/whalegirl12/Webrige/releases/download/v1.0/Webrige-1.0-Setup-x64.exe"><svg class="icon"><use href="#windows"/></svg>下载 Windows 版</a>
+        <a class="button secondary" href="#demo"><svg class="icon"><use href="#play"/></svg>查看演示</a>
+      </div>
+      <div class="version"><a data-release href="https://github.com/whalegirl12/Webrige/releases/tag/v1.0">v1.0</a><span>Windows x64</span><span data-size>209 MB</span><a data-hash href="https://github.com/whalegirl12/Webrige/releases/download/v1.0/SHA256SUMS.txt">SHA256</a></div>
+    </div>
+  </div>
+  <main>
+    <section class="engines">
+      <div class="wrap">
+        <h2>支持的引擎</h2>
+        <ul>
+          <li><img src="deepseek-color.svg" alt="">DeepSeek Harness</li>
+          <li><img src="codex-color.svg" alt="">Codex</li>
+          <li><img src="doubao-color.svg" alt="">豆包</li>
+          <li><img src="workbuddy-color.svg" alt="">WorkBuddy</li>
+        </ul>
+      </div>
+    </section>
+    <section id="demo" class="section wrap">
+      <div>
+        <p class="eyebrow">功能演示</p>
+        <h2>在微信里能做什么？</h2>
+        <div class="choices" role="group" aria-label="选择对话示例">
+          <button aria-pressed="true" aria-controls="chat"><svg class="icon"><use href="#doc"/></svg><span>处理文档<small>发来 PDF，选出需要的页面再传回。</small></span></button>
+          <button aria-pressed="false" aria-controls="chat"><svg class="icon"><use href="#scan"/></svg><span>图片识字<small>用 Windows OCR 提取图片中的文字。</small></span></button>
+          <button aria-pressed="false" aria-controls="chat"><svg class="icon"><use href="#talk"/></svg><span>群聊问答<small>被 @ 时再回复，群聊与私聊分开记。</small></span></button>
+        </div>
+      </div>
+      <div class="preview">
+        <div class="caption"><img src="w.svg" alt="" width="28" height="28">Webrige <span>模拟对话</span></div>
+        <div id="chat" aria-live="polite" aria-atomic="true">
+          <div class="me file">海边旅行指南.pdf</div>
+          <div class="me">把第 3、4 页的地图单独存成 PDF，发回给我。</div>
+          <div>地图提取好了，原文件还在。</div>
+          <div class="file">海边地图.pdf</div>
+        </div>
+        <p class="hint">需要为该会话开启「处理该会话附件」。</p>
+      </div>
+    </section>
+    <section class="guide" id="start">
+      <div class="section wrap">
+        <p class="eyebrow">快速上手</p>
+        <h2>接入你的第一个会话</h2>
+        <ol>
+          <li><h3>登录桌面客户端</h3><p>在 Windows 电脑上安装 Webrige，登录桌面微信和你想用的 AI 客户端。桥接期间请保持电脑唤醒。</p></li>
+          <li><h3>选择 AI 引擎</h3><p>打开「模型与推理」，选择已经登录的引擎。它会处理所有已接入会话的后续消息，支持的模型和推理档位以客户端为准。</p></li>
+          <li><h3>选择微信账号和聊天</h3><p>进入「微信桥接」，先选登录账号，再选私聊或群聊，设置会话权限并启动桥接。回到微信发句「你好」试试。</p></li>
+        </ol>
+        <a class="textlink" href="https://github.com/whalegirl12/Webrige/blob/main/使用说明.txt">阅读完整使用说明<svg class="icon small"><use href="#arrow"/></svg></a>
+      </div>
+    </section>
+    <section id="faq" class="section wrap">
+      <div>
+        <p class="eyebrow">使用帮助</p>
+        <h2>常见问题</h2>
+        <a class="textlink" href="https://github.com/whalegirl12/Webrige/issues">反馈问题<svg class="icon small"><use href="#arrow"/></svg></a>
+      </div>
+      <div class="questions">
+        <details><summary>需要单独填写 API Key 吗？</summary><p>桥接对话使用你在电脑上登录的引擎。先按对应客户端的要求完成配置，Webrige 会沿用它的服务和额度。可选的语音识别、语音合成服务可能需要另配密钥。</p></details>
+        <details><summary>群友能直接操作我的电脑吗？</summary><p>普通会话默认只允许聊天和看图。单独开启附件权限后，才能处理该会话提交的文件。主人在群里也沿用群权限。可审批的额外操作会发到主人私聊，确认来源和范围后再决定是否同意。</p></details>
+        <details><summary>怎么让它记住我，按喜欢的口吻说话？</summary><p>在「人设」里选预设，修改性格和说话方式，或选择「完全自定义提示词」并保存。每条私聊、每个群聊分别保留会话。群内成员共享本群的上下文。</p></details>
+        <details><summary>为什么没有收到改好的文件？</summary><p>先确认微信已下载文件、该会话已开启附件权限，再在同一聊天中明确说「把修改后的文件发给我」。如果仍未收到，请在「诊断」检查微信窗口和引擎状态。桌面自动化会受客户端版本和窗口状态影响。</p></details>
+        <details><summary>消息和附件会发到哪里？</summary><p>Webrige 在 Windows 电脑上运行，把已接入会话的请求交给选中的引擎。引擎和语音服务可能会把内容传到云端。请先确认各服务的数据处理规则，只接入你有权处理的会话。</p></details>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="w.svg" alt="" width="31" height="31">Webrige</a>
+      <div class="footlinks">
+        <a href="https://github.com/whalegirl12/Webrige">源代码</a>
+        <a href="https://github.com/whalegirl12/Webrige#贡献与致谢">贡献与致谢</a>
+        <a href="https://afdian.com/a/Banan1ce">支持项目</a>
+        <a href="#top">返回顶部 ↑</a>
+      </div>
+      <p>Webrige 是独立开源项目，与微信及各引擎厂商无官方关联。</p>
+      <p><a href="https://github.com/whalegirl12/Webrige/blob/main/LICENSE">AGPL-3.0-only</a> · <a href="https://github.com/lobehub/lobe-icons">Lobe Icons</a> <a href="Lobe-Icons-LICENSE.txt">MIT</a></p>
+    </div>
+  </footer>
+</body>
+</html>
