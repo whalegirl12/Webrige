@@ -1,5 +1,7 @@
 # Webrige
 
+[官方网站](https://whalegirl12.github.io/Webrige/) · [功能演示](https://whalegirl12.github.io/Webrige/#demo) · [快速上手](https://whalegirl12.github.io/Webrige/#start)
+
 Webrige 是 Windows 上的微信桥接程序。它把已接入会话里的消息和附件交给选中的引擎，再把回复和任务成果发回微信。可选引擎包括 DeepSeek Harness、Codex、豆包和 WorkBuddy，每条私聊和每个群聊各自保留引擎会话。
 
 ## 下载和使用
